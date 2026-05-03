@@ -1,0 +1,9 @@
+DROP TABLE IF EXISTS snapshots;
+DROP TABLE IF EXISTS outbox;
+DROP TABLE IF EXISTS conflict_events;
+DROP TABLE IF EXISTS parked_events;
+DROP TABLE IF EXISTS processed_events;
+DROP TABLE IF EXISTS event_lineage;
+DROP TABLE IF EXISTS edges;
+DROP TABLE IF EXISTS entities;
+DROP TABLE IF EXISTS events;
