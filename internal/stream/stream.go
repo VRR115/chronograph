@@ -17,7 +17,6 @@ func ensureStream(ctx context.Context, js jetstream.JetStream) error {
 		Subjects:   []string{SubjectPattern},
 		Storage:    jetstream.FileStorage,
 		Retention:  jetstream.LimitsPolicy,
-		Discard:    jetstream.DiscardOld,
 		Duplicates: 10 * time.Minute,
 	})
 	return err

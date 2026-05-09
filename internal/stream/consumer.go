@@ -4,11 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/udaykr117/chronograph/internal/events"
 )
+
+const consumerMaxDeliver = 5
+
+var consumerBackOff = []time.Duration{
+	time.Second,
+	5 * time.Second,
+	30 * time.Second,
+	2 * time.Minute,
+}
 
 type Consumer struct {
 	js          jetstream.JetStream
@@ -48,8 +58,10 @@ func (c *Consumer) Consume(ctx context.Context) error {
 		return err
 	}
 	consumer, err := c.js.CreateOrUpdateConsumer(ctx, StreamName, jetstream.ConsumerConfig{
-		Durable:   c.durableName,
-		AckPolicy: jetstream.AckExplicitPolicy,
+		Durable:    c.durableName,
+		AckPolicy:  jetstream.AckExplicitPolicy,
+		MaxDeliver: consumerMaxDeliver,
+		BackOff:    consumerBackOff,
 	})
 	if err != nil {
 		return err
