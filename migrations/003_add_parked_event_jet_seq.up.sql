@@ -1,0 +1,2 @@
+ALTER TABLE parked_events
+    ADD COLUMN jet_seq BIGINT NOT NULL DEFAULT 0;

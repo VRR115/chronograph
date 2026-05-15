@@ -1,0 +1,4 @@
+ALTER TABLE edges
+    ADD COLUMN confidence    NUMERIC(4,3) NOT NULL DEFAULT 1.0,
+    ADD COLUMN support_count INTEGER      NOT NULL DEFAULT 1,
+    ADD COLUMN avg_lag_ms    INTEGER      NOT NULL DEFAULT 0;
