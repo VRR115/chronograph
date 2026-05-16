@@ -7,14 +7,25 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+
 	"github.com/udaykr117/chronograph/internal/events"
+	"github.com/udaykr117/chronograph/internal/rules"
 	"github.com/udaykr117/chronograph/internal/storage"
 	"github.com/udaykr117/chronograph/internal/stream"
 	"github.com/udaykr117/chronograph/internal/worker"
 )
 
 type Options struct {
+	// From is the first JetStream sequence to process (inclusive). Zero means
+	// start at the stream's FirstSeq.
 	From uint64
+	// Until is the last JetStream sequence to process (inclusive). Zero means
+	// drain to the stream's current LastSeq. Tests use this to bound replay
+	// to the events they themselves published instead of nuking the stream.
+	Until uint64
+	// SubjectFilter overrides the default subject pattern. Empty means
+	// use stream.SubjectPattern (chronograph.events.>).
+	SubjectFilter string
 }
 
 type Report struct {
@@ -58,6 +69,11 @@ func Run(ctx context.Context, store *storage.ProjectionStore, js jetstream.JetSt
 		return Report{}, fmt.Errorf("nil jetstream context")
 	}
 
+	// Replay mode tells the rules engine to write lineage + edges but skip
+	// outbox writes — derived events are already in the stream from the
+	// original run and will be re-applied as we drain.
+	ctx = rules.WithReplayMode(ctx)
+
 	start := time.Now()
 
 	if err := store.ResetProjections(ctx); err != nil {
@@ -78,13 +94,21 @@ func Run(ctx context.Context, store *storage.ProjectionStore, js jetstream.JetSt
 		from = info.State.FirstSeq
 	}
 	last := info.State.LastSeq
+	if opts.Until > 0 && opts.Until < last {
+		last = opts.Until
+	}
 
 	if info.State.Msgs == 0 || last < from {
 		return finalize(ctx, store, start, from, last, 0)
 	}
 
+	filter := opts.SubjectFilter
+	if filter == "" {
+		filter = stream.SubjectPattern
+	}
+
 	cons, err := js.OrderedConsumer(ctx, stream.StreamName, jetstream.OrderedConsumerConfig{
-		FilterSubjects: []string{stream.SubjectPattern},
+		FilterSubjects: []string{filter},
 		DeliverPolicy:  jetstream.DeliverByStartSequencePolicy,
 		OptStartSeq:    from,
 		ReplayPolicy:   jetstream.ReplayInstantPolicy,
@@ -126,7 +150,10 @@ func Run(ctx context.Context, store *storage.ProjectionStore, js jetstream.JetSt
 		}
 		processed++
 
-		if meta.Sequence.Stream >= last {
+		// Stop when this was the last pending message, or when we've reached
+		// the configured Until cap. NumPending is robust to deleted seqs in
+		// the range, where checking against LastSeq would hang.
+		if meta.NumPending == 0 || meta.Sequence.Stream >= last {
 			break
 		}
 	}

@@ -1,0 +1,312 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/udaykr117/chronograph/internal/api"
+	"github.com/udaykr117/chronograph/internal/events"
+	"github.com/udaykr117/chronograph/internal/rules"
+	"github.com/udaykr117/chronograph/internal/storage"
+)
+
+// TestAPIEndToEnd seeds the SRE topology + an incident through the projection
+// store with rules attached, then drives every M8 endpoint against the
+// resulting state.
+func TestAPIEndToEnd(t *testing.T) {
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("set DATABASE_URL to run api integration tests")
+	}
+
+	ctx := context.Background()
+	pool := newAPITestPool(t, databaseURL)
+	engine := rules.NewEngine(rules.SRERules()...)
+	store := storage.NewProjectionStore(pool).WithRules(engine)
+
+	jetSeq := uint64(1)
+	apply := func(ev events.Event) {
+		t.Helper()
+		if _, err := store.ApplyEvent(ctx, ev, jetSeq); err != nil {
+			t.Fatalf("ApplyEvent: %v", err)
+		}
+		jetSeq++
+	}
+
+	apply(mustEvent(t, "ServiceRegistered", "service", "postgres-main", 1, map[string]any{
+		"role": "primary-database", "status": "healthy",
+	}))
+	apply(mustEvent(t, "ServiceRegistered", "service", "payment-api", 1, map[string]any{
+		"role": "payment-processor", "status": "healthy", "depends_on": "postgres-main",
+	}))
+	apply(mustEvent(t, "ServiceRegistered", "service", "queue-worker", 1, map[string]any{
+		"role": "async-processor", "status": "healthy", "depends_on": "payment-api",
+	}))
+	apply(mustEvent(t, "MetricThresholdBreached", "service", "postgres-main", 2, map[string]any{
+		"status": "degraded", "metric": "p99_query_latency_ms", "value": 4200, "threshold": 500,
+	}))
+	apply(mustEvent(t, "HealthCheckFailed", "service", "payment-api", 2, map[string]any{
+		"status": "degraded", "check": "db_connection",
+	}))
+	failV3 := mustEvent(t, "HealthCheckFailed", "service", "payment-api", 3, map[string]any{
+		"status": "degraded", "check": "db_connection", "consecutive_failures": 3,
+	})
+	apply(failV3)
+	apply(mustEvent(t, "RetryStormDetected", "service", "payment-api", 4, map[string]any{
+		"status": "critical", "retries_per_second": 847,
+	}))
+	apply(mustEvent(t, "HealthCheckPassed", "service", "payment-api", 5, map[string]any{
+		"status": "healthy",
+	}))
+
+	// Drain the outbox in-process: rule 5 wrote one derived CascadeRiskDetected
+	// event when HealthCheckFailed v3 fired. Apply it manually so the projection
+	// writes the event_lineage row (apply-time lineage semantics).
+	drainOutbox(t, ctx, pool, store, &jetSeq)
+
+	srv := api.NewServer(pool)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	t.Run("GET /healthz", func(t *testing.T) {
+		var got map[string]string
+		doJSON(t, ts.URL+"/healthz", &got)
+		if got["status"] != "ok" {
+			t.Fatalf("status = %q, want ok", got["status"])
+		}
+	})
+
+	t.Run("GET /entities/{id}", func(t *testing.T) {
+		var got storage.EntityView
+		doJSON(t, ts.URL+"/entities/payment-api", &got)
+		if got.Version != 5 {
+			t.Fatalf("version = %d, want 5", got.Version)
+		}
+		if got.State["status"] != "healthy" {
+			t.Fatalf("status = %v, want healthy", got.State["status"])
+		}
+		if got.State["role"] != "payment-processor" {
+			t.Fatalf("role = %v, want payment-processor (merge must preserve)", got.State["role"])
+		}
+	})
+
+	t.Run("GET /entities/{id} 404", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/entities/does-not-exist")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", resp.StatusCode)
+		}
+	})
+
+	t.Run("GET /entities/{id}/at", func(t *testing.T) {
+		atV3 := failV3.OccurredAt.UTC().Format(time.RFC3339Nano)
+		var got storage.EntityAtView
+		doJSON(t, ts.URL+"/entities/payment-api/at?ts="+atV3, &got)
+		if got.Version != 3 {
+			t.Fatalf("version = %d, want 3", got.Version)
+		}
+		if got.State["status"] != "degraded" {
+			t.Fatalf("status = %v, want degraded (at v=3)", got.State["status"])
+		}
+	})
+
+	t.Run("GET /entities/{id}/diff", func(t *testing.T) {
+		earliest := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
+		latest := time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339)
+		var got storage.EntityDiffView
+		doJSON(t, ts.URL+"/entities/payment-api/diff?from="+earliest+"&to="+latest, &got)
+		if got.ToVersion != 5 {
+			t.Fatalf("to_version = %d, want 5", got.ToVersion)
+		}
+		if len(got.EventsBetween) != 5 {
+			t.Fatalf("events_between count = %d, want 5", len(got.EventsBetween))
+		}
+	})
+
+	t.Run("GET /entities/{id}/causal-chain", func(t *testing.T) {
+		var got storage.CausalChainView
+		doJSON(t, ts.URL+"/entities/payment-api/causal-chain?depth=3", &got)
+		if len(got.Nodes) == 0 {
+			t.Fatal("expected at least one event in chain")
+		}
+		// Every node in payment-api's chain should be on payment-api itself
+		// or a derivation source (rule 5 doesn't write back to payment-api).
+		for _, n := range got.Nodes {
+			if n.Depth == 0 && n.EntityID != "payment-api" {
+				t.Fatalf("depth-0 node entity = %s, want payment-api", n.EntityID)
+			}
+		}
+	})
+
+	t.Run("GET /entities/{id}/downstream", func(t *testing.T) {
+		var got storage.DownstreamView
+		doJSON(t, ts.URL+"/entities/postgres-main/downstream?relationship=triggers&depth=3", &got)
+		// postgres-main triggers payment-api (rule 3) and queue-worker would
+		// only be reachable if rule 4 ran (RetryStormDetected on payment-api).
+		// We DID seed RetryStormDetected, so triggers chain should be 2 hops.
+		seen := map[string]int{}
+		for _, e := range got.Edges {
+			seen[e.From+"->"+e.To] = e.Depth
+		}
+		if seen["postgres-main->payment-api"] != 1 {
+			t.Fatalf("postgres-main->payment-api depth = %d, want 1\nedges:\n%s", seen["postgres-main->payment-api"], dumpEdges(got.Edges))
+		}
+		if seen["payment-api->queue-worker"] != 2 {
+			t.Fatalf("payment-api->queue-worker depth = %d, want 2\nedges:\n%s", seen["payment-api->queue-worker"], dumpEdges(got.Edges))
+		}
+	})
+
+	t.Run("GET /search?event_type=", func(t *testing.T) {
+		var got storage.SearchResult
+		doJSON(t, ts.URL+"/search?event_type=HealthCheckFailed", &got)
+		if got.Count != 2 {
+			t.Fatalf("search count = %d, want 2", got.Count)
+		}
+		for _, ev := range got.Events {
+			if ev.EventType != "HealthCheckFailed" {
+				t.Fatalf("got non-matching event_type %q", ev.EventType)
+			}
+		}
+	})
+
+	t.Run("GET /search missing filter", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/search")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+	})
+}
+
+func doJSON(t *testing.T, url string, dst any) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET %s status = %d body=%s", url, resp.StatusCode, string(body))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+		t.Fatalf("decode %s: %v", url, err)
+	}
+}
+
+func dumpEdges(edges []storage.DownstreamEdge) string {
+	var lines []string
+	for _, e := range edges {
+		lines = append(lines, fmt.Sprintf("  d=%d %s -[%s]-> %s (conf=%.3f)", e.Depth, e.From, e.Relationship, e.To, e.Confidence))
+	}
+	sort.Strings(lines)
+	return joinLines(lines)
+}
+
+func joinLines(lines []string) string {
+	out := ""
+	for _, l := range lines {
+		out += l + "\n"
+	}
+	return out
+}
+
+func drainOutbox(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *storage.ProjectionStore, jetSeq *uint64) {
+	t.Helper()
+	rows, err := pool.Query(ctx, `SELECT event FROM outbox WHERE published_at IS NULL ORDER BY created_at`)
+	if err != nil {
+		t.Fatalf("query outbox: %v", err)
+	}
+	defer rows.Close()
+	var pending [][]byte
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			t.Fatalf("scan outbox: %v", err)
+		}
+		pending = append(pending, raw)
+	}
+	for _, raw := range pending {
+		var ev events.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("decode outbox event: %v", err)
+		}
+		if _, err := store.ApplyEvent(ctx, ev, *jetSeq); err != nil {
+			t.Fatalf("apply outbox event: %v", err)
+		}
+		*jetSeq++
+	}
+}
+
+func mustEvent(t *testing.T, eventType, entityType, entityID string, version int, payload map[string]any) events.Event {
+	t.Helper()
+	ev, err := events.NewRootEvent(eventType, entityType, entityID, version, "api-test", payload)
+	if err != nil {
+		t.Fatalf("NewRootEvent: %v", err)
+	}
+	return ev
+}
+
+func newAPITestPool(t *testing.T, databaseURL string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+
+	adminPool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer adminPool.Close()
+
+	schemaName := fmt.Sprintf("chronograph_api_%d", time.Now().UnixNano())
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); err != nil {
+		t.Fatalf("drop: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA %s`, schemaName)); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName))
+	})
+
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schemaName
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("connect schema: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	migrations, _ := filepath.Glob("../../migrations/*.up.sql")
+	sort.Strings(migrations)
+	for _, path := range migrations {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if _, err := pool.Exec(ctx, string(raw)); err != nil {
+			t.Fatalf("apply %s: %v", path, err)
+		}
+	}
+	return pool
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -314,14 +315,18 @@ func TestIntegrationPublishConsume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Unique entity_id per run + subject-filtered consumer means we don't need
+	// to touch the production stream. Live demo data stays put when tests run.
+	entityID := fmt.Sprintf("asset-integration-%d", time.Now().UnixNano())
+	testSubject := SubjectRoot + ".Asset." + entityID
+	durableName := fmt.Sprintf("test-worker-%d", time.Now().UnixNano())
+
 	t.Cleanup(func() {
 		ctx := context.Background()
+		_ = js.DeleteConsumer(ctx, StreamName, durableName)
 		if s, err := js.Stream(ctx, StreamName); err == nil {
-			_ = s.Purge(ctx, jetstream.WithPurgeSubject(
-				SubjectRoot+".Asset.asset-integration-1",
-			))
+			_ = s.Purge(ctx, jetstream.WithPurgeSubject(testSubject))
 		}
-		_ = js.DeleteConsumer(ctx, StreamName, "test-worker")
 	})
 
 	publisher, err := NewPublisher(nc)
@@ -336,7 +341,7 @@ func TestIntegrationPublishConsume(t *testing.T) {
 	received := make(chan events.Event, 1)
 	receivedSeq := make(chan uint64, 1)
 
-	consumer, err := NewConsumer(nc, "test-worker", func(ctx context.Context, event events.Event, jetSeq uint64) error {
+	consumer, err := NewConsumer(nc, durableName, func(ctx context.Context, event events.Event, jetSeq uint64) error {
 		received <- event
 		receivedSeq <- jetSeq
 		return nil
@@ -344,18 +349,19 @@ func TestIntegrationPublishConsume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	consumer.WithFilterSubject(testSubject)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	go func() {
-		_ = consumer.Consume(ctx)
+		_ = consumer.Consume(runCtx)
 	}()
 
 	event, err := events.NewRootEvent(
 		"EntityCreated",
 		"Asset",
-		"asset-integration-1",
+		entityID,
 		1,
 		"integration-run-1",
 		map[string]any{"name": "Pump A"},

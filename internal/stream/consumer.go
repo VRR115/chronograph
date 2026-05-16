@@ -21,9 +21,11 @@ var consumerBackOff = []time.Duration{
 }
 
 type Consumer struct {
-	js          jetstream.JetStream
-	durableName string
-	handler     Handler
+	js            jetstream.JetStream
+	durableName   string
+	filterSubject string
+	deliverPolicy jetstream.DeliverPolicy
+	handler       Handler
 }
 
 type Handler func(context.Context, events.Event, uint64) error
@@ -43,10 +45,27 @@ func NewConsumer(nc *nats.Conn, durableName string, handler Handler) (*Consumer,
 		return nil, err
 	}
 	return &Consumer{
-		js:          js,
-		durableName: durableName,
-		handler:     handler,
+		js:            js,
+		durableName:   durableName,
+		deliverPolicy: jetstream.DeliverAllPolicy,
+		handler:       handler,
 	}, nil
+}
+
+// WithFilterSubject restricts the consumer to a single subject (e.g.
+// "chronograph.events.service.payment-api"). Default is no filter — sees
+// every event on the stream.
+func (c *Consumer) WithFilterSubject(subject string) *Consumer {
+	c.filterSubject = subject
+	return c
+}
+
+// WithDeliverNew starts the consumer at the next message published, ignoring
+// anything already in the stream. Used by integration tests that want
+// hermetic delivery without purging shared streams.
+func (c *Consumer) WithDeliverNew() *Consumer {
+	c.deliverPolicy = jetstream.DeliverNewPolicy
+	return c
 }
 
 func (c *Consumer) EnsureStream(ctx context.Context) error {
@@ -57,12 +76,17 @@ func (c *Consumer) Consume(ctx context.Context) error {
 	if err := c.EnsureStream(ctx); err != nil {
 		return err
 	}
-	consumer, err := c.js.CreateOrUpdateConsumer(ctx, StreamName, jetstream.ConsumerConfig{
-		Durable:    c.durableName,
-		AckPolicy:  jetstream.AckExplicitPolicy,
-		MaxDeliver: consumerMaxDeliver,
-		BackOff:    consumerBackOff,
-	})
+	cfg := jetstream.ConsumerConfig{
+		Durable:       c.durableName,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		MaxDeliver:    consumerMaxDeliver,
+		BackOff:       consumerBackOff,
+		DeliverPolicy: c.deliverPolicy,
+	}
+	if c.filterSubject != "" {
+		cfg.FilterSubject = c.filterSubject
+	}
+	consumer, err := c.js.CreateOrUpdateConsumer(ctx, StreamName, cfg)
 	if err != nil {
 		return err
 	}

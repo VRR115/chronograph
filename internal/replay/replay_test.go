@@ -40,11 +40,6 @@ func TestReplayReproducesStateHash(t *testing.T) {
 		t.Fatalf("init jetstream: %v", err)
 	}
 
-	_ = js.DeleteStream(ctx, stream.StreamName)
-	t.Cleanup(func() {
-		_ = js.DeleteStream(context.Background(), stream.StreamName)
-	})
-
 	publisher, err := stream.NewPublisher(nc)
 	if err != nil {
 		t.Fatalf("create publisher: %v", err)
@@ -58,8 +53,21 @@ func TestReplayReproducesStateHash(t *testing.T) {
 		jetSeq uint64
 	}
 
-	asset := "asset-replay"
-	other := "asset-other"
+	// Unique entity IDs per run + Until-bounded replay means we share the
+	// production stream without nuking it. Cleanup purges only the subjects
+	// this test published to.
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	asset := "asset-replay-" + suffix
+	other := "asset-other-" + suffix
+
+	t.Cleanup(func() {
+		ctx := context.Background()
+		if s, err := js.Stream(ctx, stream.StreamName); err == nil {
+			_ = s.Purge(ctx, jetstream.WithPurgeSubject(stream.SubjectRoot+".Asset."+asset))
+			_ = s.Purge(ctx, jetstream.WithPurgeSubject(stream.SubjectRoot+".Asset."+other))
+		}
+	})
+
 	e1 := mustEvent(t, asset, 1, "created")
 	e3 := mustEvent(t, asset, 3, "finalized")
 	e2 := mustEvent(t, asset, 2, "updated")
@@ -71,6 +79,8 @@ func TestReplayReproducesStateHash(t *testing.T) {
 		seq := mustPublish(ctx, t, js, ev)
 		steps = append(steps, publishStep{event: ev, jetSeq: seq})
 	}
+	firstSeq := steps[0].jetSeq
+	lastSeq := steps[len(steps)-1].jetSeq
 
 	processor := worker.NewProcessor(store)
 	for _, s := range steps {
@@ -97,7 +107,7 @@ func TestReplayReproducesStateHash(t *testing.T) {
 		t.Fatalf("original parked count = %d, want 0", originalCounts.ParkedEvents)
 	}
 
-	report, err := Run(ctx, store, js, Options{})
+	report, err := Run(ctx, store, js, Options{From: firstSeq, Until: lastSeq})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

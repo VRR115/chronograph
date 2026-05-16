@@ -1,0 +1,344 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/udaykr117/chronograph/internal/api"
+	"github.com/udaykr117/chronograph/internal/events"
+	"github.com/udaykr117/chronograph/internal/replay"
+	"github.com/udaykr117/chronograph/internal/rules"
+	"github.com/udaykr117/chronograph/internal/storage"
+	"github.com/udaykr117/chronograph/internal/stream"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage(os.Stderr)
+		os.Exit(2)
+	}
+
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch cmd {
+	case "migrate":
+		err = runMigrate(ctx, args)
+	case "replay":
+		err = runReplay(ctx, args)
+	case "seed":
+		err = runSeed(ctx, args)
+	case "api":
+		err = runAPI(ctx, args)
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
+		usage(os.Stderr)
+		os.Exit(2)
+	}
+
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func usage(w *os.File) {
+	fmt.Fprintln(w, "usage: chronograph <command> [options]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  migrate              apply database migrations from MIGRATIONS_DIR")
+	fmt.Fprintln(w, "  seed                 publish SRE incident demo events to JetStream")
+	fmt.Fprintln(w, "  replay [--from N]    reset projections and re-derive from JetStream")
+	fmt.Fprintln(w, "  api [--addr :8080]   start the read-side HTTP query API")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "environment:")
+	fmt.Fprintln(w, "  DATABASE_URL         postgres connection string (required for migrate/replay)")
+	fmt.Fprintln(w, "  NATS_URL             nats connection string (default nats://127.0.0.1:4222)")
+	fmt.Fprintln(w, "  MIGRATIONS_DIR       directory of *.up.sql files (default ./migrations)")
+}
+
+func runMigrate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
+	dirFlag := fs.String("dir", "", "migrations directory (overrides MIGRATIONS_DIR)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dir := *dirFlag
+	if dir == "" {
+		dir = envOr("MIGRATIONS_DIR", "migrations")
+	}
+
+	pool, err := openPool(ctx)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	applied, err := storage.ApplyMigrations(ctx, pool, dir)
+	if err != nil {
+		return err
+	}
+	if len(applied) == 0 {
+		fmt.Println("no pending migrations")
+		return nil
+	}
+	fmt.Printf("applied %d migration(s):\n", len(applied))
+	for _, name := range applied {
+		fmt.Printf("  - %s\n", name)
+	}
+	return nil
+}
+
+func runReplay(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("replay", flag.ExitOnError)
+	from := fs.Uint64("from", 0, "JetStream sequence to start from (0 = stream start)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	pool, err := openPool(ctx)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	nc, err := openNATS()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = nc.Drain() }()
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("init jetstream: %w", err)
+	}
+
+	store := storage.NewProjectionStore(pool).WithRules(rules.NewEngine(rules.SRERules()...))
+	report, err := replay.Run(ctx, store, js, replay.Options{From: *from})
+	if err != nil {
+		return err
+	}
+	fmt.Print(report)
+	return nil
+}
+
+func openPool(ctx context.Context) (*pgxpool.Pool, error) {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		return nil, fmt.Errorf("DATABASE_URL is required")
+	}
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return nil, fmt.Errorf("connect to postgres: %w", err)
+	}
+	return pool, nil
+}
+
+func openNATS() (*nats.Conn, error) {
+	url := envOr("NATS_URL", nats.DefaultURL)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		return nil, fmt.Errorf("connect to nats: %w", err)
+	}
+	return nc, nil
+}
+
+func runSeed(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("seed", flag.ExitOnError)
+	reset := fs.Bool("reset", false, "purge stream and reset projections before seeding")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	nc, err := openNATS()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = nc.Drain() }()
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("init jetstream: %w", err)
+	}
+
+	if *reset {
+		pool, err := openPool(ctx)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+
+		store := storage.NewProjectionStore(pool)
+		if err := store.ResetProjections(ctx); err != nil {
+			return fmt.Errorf("reset projections: %w", err)
+		}
+		if s, err := js.Stream(ctx, stream.StreamName); err == nil {
+			if err := s.Purge(ctx); err != nil {
+				return fmt.Errorf("purge stream: %w", err)
+			}
+		}
+		fmt.Println("reset: projections cleared, stream purged")
+	}
+
+	pub, err := stream.NewPublisher(nc)
+	if err != nil {
+		return fmt.Errorf("create publisher: %w", err)
+	}
+	if err := pub.EnsureStream(ctx); err != nil {
+		return fmt.Errorf("ensure stream: %w", err)
+	}
+
+	type step struct {
+		eventType  string
+		entityType string
+		entityID   string
+		version    int
+		payload    map[string]any
+	}
+
+	steps := []step{
+		// Static topology — full initial state per entity
+		{"ServiceRegistered", "service", "postgres-main", 1, map[string]any{
+			"role": "primary-database", "status": "healthy",
+		}},
+		{"ServiceRegistered", "service", "payment-api", 1, map[string]any{
+			"role": "payment-processor", "status": "healthy", "depends_on": "postgres-main",
+		}},
+		{"ServiceRegistered", "service", "auth-api", 1, map[string]any{
+			"role": "authentication", "status": "healthy", "depends_on": "postgres-main",
+		}},
+		{"ServiceRegistered", "service", "gateway", 1, map[string]any{
+			"role": "api-gateway", "status": "healthy", "monitors": []string{"payment-api", "auth-api"},
+		}},
+		{"ServiceRegistered", "service", "queue-worker", 1, map[string]any{
+			"role": "async-processor", "status": "healthy", "depends_on": "payment-api",
+		}},
+		{"ServiceRegistered", "service", "alert-svc", 1, map[string]any{
+			"role": "alerting", "status": "healthy",
+		}},
+		{"ServiceRegistered", "service", "health-dashboard", 1, map[string]any{
+			"role": "observability", "status": "healthy",
+		}},
+
+		// Incident: DB latency spike
+		{"MetricThresholdBreached", "service", "postgres-main", 2, map[string]any{
+			"status": "degraded", "metric": "p99_query_latency_ms", "value": 4200, "threshold": 500,
+		}},
+
+		// Payment API times out — only the delta fields
+		{"HealthCheckFailed", "service", "payment-api", 2, map[string]any{
+			"status": "degraded", "check": "db_connection", "error": "context deadline exceeded",
+		}},
+		{"HealthCheckFailed", "service", "payment-api", 3, map[string]any{
+			"status": "degraded", "check": "db_connection", "consecutive_failures": 3,
+		}},
+
+		// Auth API also degraded
+		{"HealthCheckFailed", "service", "auth-api", 2, map[string]any{
+			"status": "degraded", "check": "db_connection", "error": "context deadline exceeded",
+		}},
+
+		// Retry storm
+		{"RetryStormDetected", "service", "payment-api", 4, map[string]any{
+			"status": "critical", "retries_per_second": 847, "normal_rps": 12,
+		}},
+
+		// Queue backs up
+		{"QueueDepthExceeded", "service", "queue-worker", 2, map[string]any{
+			"status": "critical", "depth": 14200, "max_depth": 1000,
+		}},
+
+		// Gateway returns 503s
+		{"UpstreamDegraded", "service", "gateway", 2, map[string]any{
+			"status": "critical", "upstream": "payment-api", "error_rate_pct": 94,
+		}},
+
+		// Alert fires
+		{"AlertFired", "service", "alert-svc", 2, map[string]any{
+			"status": "firing", "severity": "P1",
+			"title":    "Payment API critical — DB latency cascade",
+			"entities": []string{"postgres-main", "payment-api", "queue-worker", "gateway"},
+		}},
+
+		// DB recovers
+		{"MetricRecovered", "service", "postgres-main", 3, map[string]any{
+			"status": "healthy", "metric": "p99_query_latency_ms", "value": 48,
+		}},
+
+		// Services recover in order
+		{"HealthCheckPassed", "service", "payment-api", 5, map[string]any{
+			"status": "healthy", "check": "db_connection",
+		}},
+		{"HealthCheckPassed", "service", "auth-api", 3, map[string]any{
+			"status": "healthy", "check": "db_connection",
+		}},
+		{"QueueDrained", "service", "queue-worker", 3, map[string]any{
+			"status": "healthy", "depth": 0,
+		}},
+		{"UpstreamRecovered", "service", "gateway", 3, map[string]any{
+			"status": "healthy", "upstream": "payment-api", "error_rate_pct": 0.2,
+		}},
+		{"AlertResolved", "service", "alert-svc", 3, map[string]any{
+			"status": "resolved", "severity": "P1",
+			"title":            "Payment API critical — resolved",
+			"duration_minutes": 14,
+		}},
+	}
+
+	correlationID := "incident-2026-db-latency-cascade"
+	fmt.Printf("seeding %d events  correlation=%s\n\n", len(steps), correlationID)
+
+	for _, s := range steps {
+		ev, err := events.NewRootEvent(s.eventType, s.entityType, s.entityID, s.version, correlationID, s.payload)
+		if err != nil {
+			return fmt.Errorf("build %s/%s v%d: %w", s.entityType, s.entityID, s.version, err)
+		}
+		if err := pub.Publish(ctx, ev); err != nil {
+			return fmt.Errorf("publish %s/%s v%d: %w", s.entityType, s.entityID, s.version, err)
+		}
+		fmt.Printf("  %-30s  %-16s  v%d\n", s.eventType, s.entityID, s.version)
+	}
+
+	fmt.Printf("\ndone — %d events published\n", len(steps))
+	return nil
+}
+
+func runAPI(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("api", flag.ExitOnError)
+	addr := fs.String("addr", ":8080", "listen address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	pool, err := openPool(ctx)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	server := api.NewServer(pool)
+	log.Printf("api listening on %s", *addr)
+	return server.ListenAndServe(ctx, *addr)
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
