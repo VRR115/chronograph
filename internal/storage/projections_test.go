@@ -3,14 +3,12 @@ package storage
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/udaykr117/chronograph/internal/events"
+	"github.com/udaykr117/chronograph/internal/testutil"
 )
 
 func TestApplyEventRequiresInitializedStore(t *testing.T) {
@@ -394,60 +392,7 @@ func TestEdgesAllowOneActiveRelationshipPerPairAndType(t *testing.T) {
 
 func newTestStore(t *testing.T) *ProjectionStore {
 	t.Helper()
-
-	databaseURL := os.Getenv("DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("set DATABASE_URL to run storage integration tests")
-	}
-
-	ctx := context.Background()
-	adminPool, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		t.Fatalf("connect to postgres: %v", err)
-	}
-	defer adminPool.Close()
-
-	schemaName := fmt.Sprintf("chronograph_test_%s", strings.ReplaceAll(t.Name(), "/", "_"))
-	_, err = adminPool.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName))
-	if err != nil {
-		t.Fatalf("drop test schema: %v", err)
-	}
-	_, err = adminPool.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA %s`, schemaName))
-	if err != nil {
-		t.Fatalf("create test schema: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = adminPool.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName))
-	})
-
-	config, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatalf("parse database url: %v", err)
-	}
-	config.ConnConfig.RuntimeParams["search_path"] = schemaName
-
-	pool, err := pgxpool.NewWithConfig(ctx, config)
-	if err != nil {
-		t.Fatalf("connect to test schema: %v", err)
-	}
-	t.Cleanup(pool.Close)
-
-	migrationFiles, err := filepath.Glob("../../migrations/*.up.sql")
-	if err != nil {
-		t.Fatalf("list migrations: %v", err)
-	}
-	sort.Strings(migrationFiles)
-	for _, path := range migrationFiles {
-		migration, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read migration %s: %v", path, err)
-		}
-		if _, err := pool.Exec(ctx, string(migration)); err != nil {
-			t.Fatalf("apply migration %s: %v", path, err)
-		}
-	}
-
-	return NewProjectionStore(pool)
+	return NewProjectionStore(testutil.NewPool(t))
 }
 
 func newTestEvent(t *testing.T, entityID string, version int, status string) events.Event {

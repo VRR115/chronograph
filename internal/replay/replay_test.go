@@ -5,28 +5,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
 	"github.com/udaykr117/chronograph/internal/events"
+	"github.com/udaykr117/chronograph/internal/rules"
+	"github.com/udaykr117/chronograph/internal/sre"
 	"github.com/udaykr117/chronograph/internal/storage"
 	"github.com/udaykr117/chronograph/internal/stream"
+	"github.com/udaykr117/chronograph/internal/testutil"
 	"github.com/udaykr117/chronograph/internal/worker"
 )
 
 func TestReplayReproducesStateHash(t *testing.T) {
-	databaseURL := os.Getenv("DATABASE_URL")
 	natsURL := os.Getenv("CHRONOGRAPH_NATS_URL")
-	if databaseURL == "" || natsURL == "" {
-		t.Skip("set DATABASE_URL and CHRONOGRAPH_NATS_URL to run replay integration test")
+	if natsURL == "" {
+		t.Skip("set CHRONOGRAPH_NATS_URL to run replay integration test")
 	}
 
 	ctx := context.Background()
-	pool := newReplayTestPool(t, databaseURL)
+	pool := testutil.NewPool(t)
 	store := storage.NewProjectionStore(pool)
 
 	nc, err := nats.Connect(natsURL)
@@ -129,43 +130,93 @@ func TestReplayReproducesStateHash(t *testing.T) {
 	}
 }
 
-func newReplayTestPool(t *testing.T, databaseURL string) *pgxpool.Pool {
-	t.Helper()
+// TestReplayWithRulesIsDeterministic guards against the bug class where rule
+// firings produce different state on replay than on the original processing.
+// The cmd/chronograph replay command attaches rules; if a rule wrote
+// non-deterministic data (random UUID into lineage, wall-clock timestamp,
+// etc.) the state hash would diverge across runs. Two back-to-back replays
+// must produce the same hash and the same rule_firings rows.
+func TestReplayWithRulesIsDeterministic(t *testing.T) {
+	natsURL := os.Getenv("CHRONOGRAPH_NATS_URL")
+	if natsURL == "" {
+		t.Skip("set CHRONOGRAPH_NATS_URL to run replay integration test")
+	}
 
 	ctx := context.Background()
-	adminPool, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		t.Fatalf("connect to postgres: %v", err)
-	}
-	defer adminPool.Close()
+	pool := testutil.NewPool(t)
+	engine := rules.NewEngine(sre.SRERules()...)
+	store := storage.NewProjectionStore(pool).WithRules(engine)
 
-	schemaName := fmt.Sprintf("chronograph_replay_%s", strings.ReplaceAll(t.Name(), "/", "_"))
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); err != nil {
-		t.Fatalf("drop test schema: %v", err)
+	nc, err := nats.Connect(natsURL)
+	if err != nil {
+		t.Fatalf("connect to nats: %v", err)
 	}
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA %s`, schemaName)); err != nil {
-		t.Fatalf("create test schema: %v", err)
+	t.Cleanup(func() { _ = nc.Drain() })
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatalf("init jetstream: %v", err)
 	}
+	publisher, err := stream.NewPublisher(nc)
+	if err != nil {
+		t.Fatalf("publisher: %v", err)
+	}
+	if err := publisher.EnsureStream(ctx); err != nil {
+		t.Fatalf("ensure stream: %v", err)
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	svc := "rules-svc-" + suffix
 	t.Cleanup(func() {
-		_, _ = adminPool.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName))
+		ctx := context.Background()
+		if s, err := js.Stream(ctx, stream.StreamName); err == nil {
+			_ = s.Purge(ctx, jetstream.WithPurgeSubject(stream.SubjectRoot+".service."+svc))
+		}
 	})
 
-	config, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatalf("parse database url: %v", err)
+	mk := func(eventType string, version int, payload map[string]any) events.Event {
+		ev, err := events.NewRootEvent(eventType, "service", svc, version, "replay-rules-test", payload)
+		if err != nil {
+			t.Fatalf("event: %v", err)
+		}
+		return ev
 	}
-	config.ConnConfig.RuntimeParams["search_path"] = schemaName
 
-	pool, err := pgxpool.NewWithConfig(ctx, config)
-	if err != nil {
-		t.Fatalf("connect to test schema: %v", err)
+	// A 4-event sequence that exercises Assert (service_depends_on),
+	// Derive (cascade_risk_detection), and Close (recovery_closes_triggers).
+	seq := []events.Event{
+		mk("ServiceRegistered", 1, map[string]any{"role": "demo", "status": "healthy", "depends_on": "anchor-" + suffix}),
+		mk("HealthCheckFailed", 2, map[string]any{"status": "degraded", "consecutive_failures": 3}),
+		mk("RetryStormDetected", 3, map[string]any{"status": "critical"}),
+		mk("HealthCheckPassed", 4, map[string]any{"status": "healthy"}),
 	}
-	t.Cleanup(pool.Close)
+	var first, last uint64
+	for i, ev := range seq {
+		seqNo := mustPublish(ctx, t, js, ev)
+		if i == 0 {
+			first = seqNo
+		}
+		last = seqNo
+	}
 
-	if _, err := storage.ApplyMigrations(ctx, pool, "../../migrations"); err != nil {
-		t.Fatalf("apply migrations: %v", err)
+	report1, err := Run(ctx, store, js, Options{From: first, Until: last})
+	if err != nil {
+		t.Fatalf("Run #1: %v", err)
 	}
-	return pool
+	report2, err := Run(ctx, store, js, Options{From: first, Until: last})
+	if err != nil {
+		t.Fatalf("Run #2: %v", err)
+	}
+
+	if report1.StateHash != report2.StateHash {
+		t.Fatalf("state hash diverged across replays\n  #1: %s\n  #2: %s", report1.StateHash, report2.StateHash)
+	}
+	if report1.Counts.RuleFirings == 0 {
+		t.Fatal("expected rule_firings to be populated by replay")
+	}
+	if report1.Counts.RuleFirings != report2.Counts.RuleFirings {
+		t.Fatalf("rule_firings count diverged: #1=%d #2=%d", report1.Counts.RuleFirings, report2.Counts.RuleFirings)
+	}
 }
 
 func mustEvent(t *testing.T, entityID string, version int, status string) events.Event {

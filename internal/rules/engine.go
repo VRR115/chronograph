@@ -46,6 +46,10 @@ func (e *Engine) Apply(ctx context.Context, tx pgx.Tx, cause events.Event) error
 			continue
 		}
 
+		if err := recordRuleFiring(ctx, tx, rule.Name, cause); err != nil {
+			return fmt.Errorf("rule %s record firing: %w", rule.Name, err)
+		}
+
 		if rule.Derive != nil {
 			specs, err := rule.Derive(ctx, cause, h)
 			if err != nil {
@@ -134,6 +138,25 @@ func readEntityVersion(ctx context.Context, tx pgx.Tx, entityID string) (int, er
 		return 0, fmt.Errorf("read entity version: %w", err)
 	}
 	return v, nil
+}
+
+// recordRuleFiring writes an audit row for every rule that matched the cause
+// event, regardless of whether the rule produced derivations, edges, or
+// closures. M10's /context endpoint uses this for rules_fired.
+func recordRuleFiring(ctx context.Context, tx pgx.Tx, ruleName string, cause events.Event) error {
+	firingID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO rule_firings (firing_id, rule_name, cause_event_id, cause_entity_id, fired_at)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (cause_event_id, rule_name) DO NOTHING
+	`, firingID, ruleName, cause.EventID, cause.EntityID, cause.OccurredAt)
+	if err != nil {
+		return fmt.Errorf("insert rule_firing: %w", err)
+	}
+	return nil
 }
 
 func insertOutbox(ctx context.Context, tx pgx.Tx, ev events.Event) error {

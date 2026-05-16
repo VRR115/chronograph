@@ -18,6 +18,8 @@ type Counts struct {
 	ProcessedEvents int
 	ParkedEvents    int
 	ConflictEvents  int
+	RuleFirings     int
+	Snapshots       int
 }
 
 func (s *ProjectionStore) Counts(ctx context.Context) (Counts, error) {
@@ -33,7 +35,9 @@ func (s *ProjectionStore) Counts(ctx context.Context) (Counts, error) {
 			(SELECT count(*) FROM event_lineage),
 			(SELECT count(*) FROM processed_events),
 			(SELECT count(*) FROM parked_events),
-			(SELECT count(*) FROM conflict_events)
+			(SELECT count(*) FROM conflict_events),
+			(SELECT count(*) FROM rule_firings),
+			(SELECT count(*) FROM snapshots)
 	`).Scan(
 		&c.Events,
 		&c.Entities,
@@ -42,6 +46,8 @@ func (s *ProjectionStore) Counts(ctx context.Context) (Counts, error) {
 		&c.ProcessedEvents,
 		&c.ParkedEvents,
 		&c.ConflictEvents,
+		&c.RuleFirings,
+		&c.Snapshots,
 	)
 	if err != nil {
 		return Counts{}, fmt.Errorf("read projection counts: %w", err)
@@ -89,6 +95,16 @@ func (s *ProjectionStore) StateHash(ctx context.Context) (string, error) {
 			SELECT entity_id, version, existing_event_id, conflicting_event_id, resolution_status
 			FROM conflict_events
 			ORDER BY entity_id, version, conflicting_event_id
+		`},
+		{"rule_firings", `
+			SELECT rule_name, cause_event_id, cause_entity_id
+			FROM rule_firings
+			ORDER BY cause_event_id, rule_name
+		`},
+		{"snapshots", `
+			SELECT entity_id, version, last_event_id, last_jet_seq, state::text
+			FROM snapshots
+			ORDER BY entity_id, version
 		`},
 	}
 

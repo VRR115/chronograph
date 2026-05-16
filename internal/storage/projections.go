@@ -132,7 +132,48 @@ func applyEventTx(ctx context.Context, tx pgx.Tx, event events.Event, jetSeq uin
 	if err := writeLineageIfDerived(ctx, tx, event); err != nil {
 		return "", err
 	}
+	if err := maybeWriteSnapshot(ctx, tx, event, jetSeq); err != nil {
+		return "", err
+	}
 	return ApplyStatusApplied, nil
+}
+
+// snapshotInterval is the per-entity version cadence at which we write a
+// snapshot row. Bounds EntityStateAt replay cost to ~N event merges. Demo
+// entities never reach this version count, so the table stays empty until a
+// real workload exercises it.
+const snapshotInterval = 50
+
+// maybeWriteSnapshot persists the current entity state every snapshotInterval
+// versions. snapshot_at is set to the cause event's OccurredAt so replay
+// produces identical snapshots to the original run.
+func maybeWriteSnapshot(ctx context.Context, tx pgx.Tx, event events.Event, jetSeq uint64) error {
+	if event.Version%snapshotInterval != 0 {
+		return nil
+	}
+	var stateBytes []byte
+	err := tx.QueryRow(ctx, `SELECT state FROM entities WHERE entity_id = $1`, event.EntityID).Scan(&stateBytes)
+	if err != nil {
+		return fmt.Errorf("read entity for snapshot: %w", err)
+	}
+	snapID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO snapshots (
+			snapshot_id, entity_id, entity_type, version,
+			snapshot_at, state, last_event_id, last_jet_seq
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`,
+		snapID, event.EntityID, event.EntityType, event.Version,
+		event.OccurredAt, stateBytes, event.EventID, jetSeq,
+	)
+	if err != nil {
+		return fmt.Errorf("write snapshot: %w", err)
+	}
+	return nil
 }
 
 // writeLineageIfDerived records a cause→effect row when the event was produced
@@ -150,7 +191,7 @@ func writeLineageIfDerived(ctx context.Context, tx pgx.Tx, event events.Event) e
 	_, err = tx.Exec(ctx, `
 		INSERT INTO event_lineage (lineage_id, cause_event_id, effect_event_id, rule_name)
 		VALUES ($1, $2, $3, $4)
-		ON CONFLICT DO NOTHING
+		ON CONFLICT (cause_event_id, effect_event_id, rule_name) DO NOTHING
 	`, lineageID, *event.CausationID, event.EventID, event.DerivedBy)
 	if err != nil {
 		return fmt.Errorf("insert lineage: %w", err)
@@ -407,7 +448,7 @@ func (s *ProjectionStore) ResetProjections(ctx context.Context) error {
 	defer tx.Rollback(ctx)
 
 	_, err = tx.Exec(ctx, `
-        TRUNCATE snapshots, outbox, conflict_events, parked_events,
+        TRUNCATE rule_firings, snapshots, outbox, conflict_events, parked_events,
             processed_events, event_lineage, edges, entities, events;
     `)
 	if err != nil {

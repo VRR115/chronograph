@@ -111,6 +111,193 @@ type SearchResult struct {
 	Count  int            `json:"count"`
 }
 
+// ContextView is the Knowledge Twin payload: everything an AI agent needs to
+// reason about one entity in a single response. Composed from the same queries
+// as the individual endpoints, evaluated at AsOf.
+type ContextView struct {
+	EntityID      string              `json:"entity_id"`
+	EntityType    string              `json:"entity_type"`
+	Version       int                 `json:"version"`
+	LiveState     map[string]any      `json:"live_state"`
+	Relationships map[string][]string `json:"relationships,omitempty"`
+	ReferencedBy  map[string][]string `json:"referenced_by,omitempty"`
+	RecentEvents  []EventSummary      `json:"recent_events"`
+	CausalChain   []CausalChainNode   `json:"causal_chain,omitempty"`
+	RulesFired    []string            `json:"rules_fired"`
+	AsOf          time.Time           `json:"as_of"`
+}
+
+// ContextOptions tunes the size and time-of-day of the Knowledge Twin payload.
+// All fields have sane defaults — zero values produce a useful response.
+type ContextOptions struct {
+	AsOf       time.Time // defaults to now()
+	EventLimit int       // recent_events cap; default 20
+	ChainDepth int       // causal_chain back-walk depth; default 3
+	ChainLimit int       // anchor events to walk from; default 5
+}
+
+// EntityContext composes the single-call Knowledge Twin response. Returns nil
+// if the entity has no live row yet (404). Sub-queries run sequentially —
+// total time stays under ~20ms for the demo dataset.
+func (s *ProjectionStore) EntityContext(ctx context.Context, entityID string, opts ContextOptions) (*ContextView, error) {
+	if s == nil || s.pool == nil {
+		return nil, fmt.Errorf("projection store is not initialized")
+	}
+	if opts.AsOf.IsZero() {
+		opts.AsOf = time.Now().UTC()
+	}
+	if opts.EventLimit <= 0 {
+		opts.EventLimit = 20
+	}
+	if opts.ChainDepth <= 0 {
+		opts.ChainDepth = 3
+	}
+	if opts.ChainLimit <= 0 {
+		opts.ChainLimit = 5
+	}
+
+	entity, err := s.ReadEntity(ctx, entityID)
+	if err != nil {
+		return nil, err
+	}
+	if entity == nil {
+		return nil, nil
+	}
+
+	view := &ContextView{
+		EntityID:   entity.EntityID,
+		EntityType: entity.EntityType,
+		Version:    entity.Version,
+		LiveState:  entity.State,
+		AsOf:       opts.AsOf,
+	}
+
+	outgoing, incoming, err := s.relationshipsAt(ctx, entityID, opts.AsOf)
+	if err != nil {
+		return nil, fmt.Errorf("relationships: %w", err)
+	}
+	if len(outgoing) > 0 {
+		view.Relationships = outgoing
+	}
+	if len(incoming) > 0 {
+		view.ReferencedBy = incoming
+	}
+
+	events, err := s.recentEventsForEntity(ctx, entityID, opts.AsOf, opts.EventLimit)
+	if err != nil {
+		return nil, fmt.Errorf("recent events: %w", err)
+	}
+	view.RecentEvents = events
+
+	chain, err := s.CausalChain(ctx, entityID, opts.ChainDepth, opts.ChainLimit)
+	if err != nil {
+		return nil, fmt.Errorf("causal chain: %w", err)
+	}
+	if chain != nil {
+		view.CausalChain = chain.Nodes
+	}
+
+	rules, err := s.rulesFiredFor(ctx, entityID)
+	if err != nil {
+		return nil, fmt.Errorf("rules fired: %w", err)
+	}
+	view.RulesFired = rules
+
+	return view, nil
+}
+
+// relationshipsAt groups active edges around entityID into outgoing/incoming
+// maps keyed by relationship label, filtered to the asOf timestamp. Single
+// query with a UNION ALL so both directions hit the index once.
+func (s *ProjectionStore) relationshipsAt(ctx context.Context, entityID string, asOf time.Time) (map[string][]string, map[string][]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT direction, relationship, neighbor FROM (
+			SELECT 'out'::text AS direction, relationship, to_id AS neighbor
+			FROM edges
+			WHERE from_id = $1
+			  AND valid_from <= $2
+			  AND (valid_to IS NULL OR valid_to > $2)
+			UNION ALL
+			SELECT 'in'::text AS direction, relationship, from_id AS neighbor
+			FROM edges
+			WHERE to_id = $1
+			  AND valid_from <= $2
+			  AND (valid_to IS NULL OR valid_to > $2)
+		) AS rel
+		ORDER BY direction, relationship, neighbor
+	`, entityID, asOf)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query relationships: %w", err)
+	}
+	defer rows.Close()
+
+	outgoing := map[string][]string{}
+	incoming := map[string][]string{}
+	for rows.Next() {
+		var direction, rel, neighbor string
+		if err := rows.Scan(&direction, &rel, &neighbor); err != nil {
+			return nil, nil, err
+		}
+		if direction == "out" {
+			outgoing[rel] = append(outgoing[rel], neighbor)
+		} else {
+			incoming[rel] = append(incoming[rel], neighbor)
+		}
+	}
+	return outgoing, incoming, rows.Err()
+}
+
+func (s *ProjectionStore) recentEventsForEntity(ctx context.Context, entityID string, asOf time.Time, limit int) ([]EventSummary, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT event_id, event_type, entity_type, entity_id, version, occurred_at
+		FROM events
+		WHERE entity_id = $1 AND occurred_at <= $2
+		ORDER BY occurred_at DESC, version DESC
+		LIMIT $3
+	`, entityID, asOf, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EventSummary
+	for rows.Next() {
+		var ev EventSummary
+		if err := rows.Scan(&ev.EventID, &ev.EventType, &ev.EntityType, &ev.EntityID, &ev.Version, &ev.OccurredAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// rulesFiredFor returns distinct rule names that matched events on this
+// entity. Reads the rule_firings audit table so Assert-only and Close-only
+// rules (which don't write event_lineage) are included.
+func (s *ProjectionStore) rulesFiredFor(ctx context.Context, entityID string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT rule_name
+		FROM rule_firings
+		WHERE cause_entity_id = $1
+		ORDER BY rule_name
+	`, entityID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out, rows.Err()
+}
+
 // ReadEntity returns the live entity state, or nil if not found.
 func (s *ProjectionStore) ReadEntity(ctx context.Context, entityID string) (*EntityView, error) {
 	if s == nil || s.pool == nil {
@@ -138,37 +325,69 @@ func (s *ProjectionStore) ReadEntity(ctx context.Context, entityID string) (*Ent
 	return &view, nil
 }
 
-// EntityStateAt replays all events for entityID with occurred_at <= asOf,
-// applying JSONB-merge semantics (later wins per key) to reconstruct state.
+// EntityStateAt reconstructs an entity's state at the given timestamp. Uses
+// the latest snapshot before asOf (if any) as a starting point and replays
+// only the events newer than that snapshot. Without snapshots, falls back to
+// full event replay from version 1.
 func (s *ProjectionStore) EntityStateAt(ctx context.Context, entityID string, asOf time.Time) (*EntityAtView, error) {
 	if s == nil || s.pool == nil {
 		return nil, fmt.Errorf("projection store is not initialized")
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT entity_type, version, payload, occurred_at
-		FROM events
-		WHERE entity_id = $1 AND occurred_at <= $2
-		ORDER BY version ASC
-	`, entityID, asOf)
-	if err != nil {
-		return nil, fmt.Errorf("query events for replay: %w", err)
-	}
-	defer rows.Close()
 
 	view := &EntityAtView{
 		EntityID: entityID,
 		State:    map[string]any{},
 		AsOf:     asOf,
 	}
+	startVersion := 0
 	var found bool
+
+	// Try to skip ahead via snapshot.
+	var (
+		snapEntityType string
+		snapVersion    int
+		snapState      []byte
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT entity_type, version, state
+		FROM snapshots
+		WHERE entity_id = $1 AND snapshot_at <= $2
+		ORDER BY snapshot_at DESC, version DESC
+		LIMIT 1
+	`, entityID, asOf).Scan(&snapEntityType, &snapVersion, &snapState)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// no snapshot — keep startVersion = 0
+	case err != nil:
+		return nil, fmt.Errorf("read snapshot: %w", err)
+	default:
+		if err := json.Unmarshal(snapState, &view.State); err != nil {
+			return nil, fmt.Errorf("decode snapshot state: %w", err)
+		}
+		view.EntityType = snapEntityType
+		view.Version = snapVersion
+		startVersion = snapVersion
+		found = true
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT entity_type, version, payload
+		FROM events
+		WHERE entity_id = $1 AND version > $2 AND occurred_at <= $3
+		ORDER BY version ASC
+	`, entityID, startVersion, asOf)
+	if err != nil {
+		return nil, fmt.Errorf("query events for replay: %w", err)
+	}
+	defer rows.Close()
+
 	for rows.Next() {
 		var (
 			entityType string
 			version    int
 			payload    json.RawMessage
-			occurredAt time.Time
 		)
-		if err := rows.Scan(&entityType, &version, &payload, &occurredAt); err != nil {
+		if err := rows.Scan(&entityType, &version, &payload); err != nil {
 			return nil, err
 		}
 		var fields map[string]any

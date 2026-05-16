@@ -8,6 +8,9 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
+
+	chronograph "github.com/udaykr117/chronograph"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -17,9 +20,14 @@ import (
 	"github.com/udaykr117/chronograph/internal/events"
 	"github.com/udaykr117/chronograph/internal/replay"
 	"github.com/udaykr117/chronograph/internal/rules"
+	"github.com/udaykr117/chronograph/internal/sre"
 	"github.com/udaykr117/chronograph/internal/storage"
 	"github.com/udaykr117/chronograph/internal/stream"
 )
+
+func init() {
+	storage.SetEmbeddedMigrations(chronograph.Migrations)
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -73,14 +81,15 @@ func usage(w *os.File) {
 
 func runMigrate(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
-	dirFlag := fs.String("dir", "", "migrations directory (overrides MIGRATIONS_DIR)")
+	dirFlag := fs.String("dir", "", "migrations directory (overrides embedded migrations and MIGRATIONS_DIR)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	// Resolution: --dir > MIGRATIONS_DIR > embedded.
 	dir := *dirFlag
 	if dir == "" {
-		dir = envOr("MIGRATIONS_DIR", "migrations")
+		dir = os.Getenv("MIGRATIONS_DIR")
 	}
 
 	pool, err := openPool(ctx)
@@ -128,7 +137,7 @@ func runReplay(ctx context.Context, args []string) error {
 		return fmt.Errorf("init jetstream: %w", err)
 	}
 
-	store := storage.NewProjectionStore(pool).WithRules(rules.NewEngine(rules.SRERules()...))
+	store := storage.NewProjectionStore(pool).WithRules(rules.NewEngine(sre.SRERules()...))
 	report, err := replay.Run(ctx, store, js, replay.Options{From: *from})
 	if err != nil {
 		return err
@@ -303,7 +312,12 @@ func runSeed(ctx context.Context, args []string) error {
 	correlationID := "incident-2026-db-latency-cascade"
 	fmt.Printf("seeding %d events  correlation=%s\n\n", len(steps), correlationID)
 
-	for _, s := range steps {
+	// 50ms between publishes spreads OccurredAt across ~1 second so the M12
+	// scrubber has visible animation windows. Without spacing, every edge
+	// opens and closes in the same millisecond.
+	const interStepDelay = 50 * time.Millisecond
+
+	for i, s := range steps {
 		ev, err := events.NewRootEvent(s.eventType, s.entityType, s.entityID, s.version, correlationID, s.payload)
 		if err != nil {
 			return fmt.Errorf("build %s/%s v%d: %w", s.entityType, s.entityID, s.version, err)
@@ -312,6 +326,13 @@ func runSeed(ctx context.Context, args []string) error {
 			return fmt.Errorf("publish %s/%s v%d: %w", s.entityType, s.entityID, s.version, err)
 		}
 		fmt.Printf("  %-30s  %-16s  v%d\n", s.eventType, s.entityID, s.version)
+		if i < len(steps)-1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(interStepDelay):
+			}
+		}
 	}
 
 	fmt.Printf("\ndone — %d events published\n", len(steps))

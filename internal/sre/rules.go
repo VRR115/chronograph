@@ -1,4 +1,7 @@
-package rules
+// Package sre contains the hand-coded rules that model the SRE incident
+// propagation demo domain. They wire into the generic rules engine via
+// SRERules(). The split keeps internal/rules domain-agnostic.
+package sre
 
 import (
 	"context"
@@ -6,13 +9,14 @@ import (
 	"fmt"
 
 	"github.com/udaykr117/chronograph/internal/events"
+	"github.com/udaykr117/chronograph/internal/rules"
 )
 
-// SRERules returns the five hand-coded rules that model the SRE incident
-// propagation domain. They cover both static topology declarations (Assert) and
-// derived causal events (Derive).
-func SRERules() []Rule {
-	return []Rule{
+// SRERules returns the six hand-coded rules that model the SRE incident
+// propagation domain. They cover topology assertion (Assert), causal event
+// derivation (Derive), and edge closure on recovery (Close).
+func SRERules() []rules.Rule {
+	return []rules.Rule{
 		ServiceDependsOnRule(),
 		GatewayMonitorsServicesRule(),
 		DBLatencyTriggersDependentsRule(),
@@ -24,14 +28,14 @@ func SRERules() []Rule {
 
 // ServiceDependsOnRule asserts a depends_on edge when a ServiceRegistered event
 // declares a depends_on field.
-func ServiceDependsOnRule() Rule {
+func ServiceDependsOnRule() rules.Rule {
 	type payload struct {
 		DependsOn string `json:"depends_on"`
 	}
-	return Rule{
+	return rules.Rule{
 		Name:       "service_depends_on",
 		Confidence: 1.0,
-		Match: func(_ context.Context, e events.Event, _ *History) (bool, error) {
+		Match: func(_ context.Context, e events.Event, _ *rules.History) (bool, error) {
 			if e.EventType != "ServiceRegistered" {
 				return false, nil
 			}
@@ -41,12 +45,12 @@ func ServiceDependsOnRule() Rule {
 			}
 			return p.DependsOn != "", nil
 		},
-		Assert: func(_ context.Context, e events.Event, _ *History) ([]EdgeAssertion, error) {
+		Assert: func(_ context.Context, e events.Event, _ *rules.History) ([]rules.EdgeAssertion, error) {
 			var p payload
 			if err := json.Unmarshal(e.Payload, &p); err != nil {
 				return nil, err
 			}
-			return []EdgeAssertion{
+			return []rules.EdgeAssertion{
 				{FromID: e.EntityID, ToID: p.DependsOn, Relationship: "depends_on"},
 			}, nil
 		},
@@ -55,14 +59,14 @@ func ServiceDependsOnRule() Rule {
 
 // GatewayMonitorsServicesRule asserts a monitors edge for each entry in a
 // ServiceRegistered.monitors array (e.g., gateway → [payment-api, auth-api]).
-func GatewayMonitorsServicesRule() Rule {
+func GatewayMonitorsServicesRule() rules.Rule {
 	type payload struct {
 		Monitors []string `json:"monitors"`
 	}
-	return Rule{
+	return rules.Rule{
 		Name:       "gateway_monitors_services",
 		Confidence: 1.0,
-		Match: func(_ context.Context, e events.Event, _ *History) (bool, error) {
+		Match: func(_ context.Context, e events.Event, _ *rules.History) (bool, error) {
 			if e.EventType != "ServiceRegistered" {
 				return false, nil
 			}
@@ -72,14 +76,14 @@ func GatewayMonitorsServicesRule() Rule {
 			}
 			return len(p.Monitors) > 0, nil
 		},
-		Assert: func(_ context.Context, e events.Event, _ *History) ([]EdgeAssertion, error) {
+		Assert: func(_ context.Context, e events.Event, _ *rules.History) ([]rules.EdgeAssertion, error) {
 			var p payload
 			if err := json.Unmarshal(e.Payload, &p); err != nil {
 				return nil, err
 			}
-			out := make([]EdgeAssertion, 0, len(p.Monitors))
+			out := make([]rules.EdgeAssertion, 0, len(p.Monitors))
 			for _, target := range p.Monitors {
-				out = append(out, EdgeAssertion{
+				out = append(out, rules.EdgeAssertion{
 					FromID:       e.EntityID,
 					ToID:         target,
 					Relationship: "monitors",
@@ -93,14 +97,14 @@ func GatewayMonitorsServicesRule() Rule {
 // DBLatencyTriggersDependentsRule asserts triggers edges from a database (or
 // any service) whose latency metric breaches threshold to every entity that
 // depends_on it.
-func DBLatencyTriggersDependentsRule() Rule {
+func DBLatencyTriggersDependentsRule() rules.Rule {
 	type payload struct {
 		Metric string `json:"metric"`
 	}
-	return Rule{
+	return rules.Rule{
 		Name:       "db_latency_triggers_dependents",
 		Confidence: 0.85,
-		Match: func(_ context.Context, e events.Event, _ *History) (bool, error) {
+		Match: func(_ context.Context, e events.Event, _ *rules.History) (bool, error) {
 			if e.EventType != "MetricThresholdBreached" {
 				return false, nil
 			}
@@ -110,14 +114,14 @@ func DBLatencyTriggersDependentsRule() Rule {
 			}
 			return p.Metric == "p99_query_latency_ms", nil
 		},
-		Assert: func(ctx context.Context, e events.Event, h *History) ([]EdgeAssertion, error) {
+		Assert: func(ctx context.Context, e events.Event, h *rules.History) ([]rules.EdgeAssertion, error) {
 			dependents, err := h.Dependents(ctx, e.EntityID, "depends_on")
 			if err != nil {
 				return nil, err
 			}
-			out := make([]EdgeAssertion, 0, len(dependents))
+			out := make([]rules.EdgeAssertion, 0, len(dependents))
 			for _, dep := range dependents {
-				out = append(out, EdgeAssertion{
+				out = append(out, rules.EdgeAssertion{
 					FromID:       e.EntityID,
 					ToID:         dep,
 					Relationship: "triggers",
@@ -130,21 +134,21 @@ func DBLatencyTriggersDependentsRule() Rule {
 
 // RetryStormTriggersDownstreamRule asserts triggers edges from a service in a
 // retry storm to anything that depends_on it (typically a queue or worker).
-func RetryStormTriggersDownstreamRule() Rule {
-	return Rule{
+func RetryStormTriggersDownstreamRule() rules.Rule {
+	return rules.Rule{
 		Name:       "retry_storm_triggers_downstream",
 		Confidence: 0.9,
-		Match: func(_ context.Context, e events.Event, _ *History) (bool, error) {
+		Match: func(_ context.Context, e events.Event, _ *rules.History) (bool, error) {
 			return e.EventType == "RetryStormDetected", nil
 		},
-		Assert: func(ctx context.Context, e events.Event, h *History) ([]EdgeAssertion, error) {
+		Assert: func(ctx context.Context, e events.Event, h *rules.History) ([]rules.EdgeAssertion, error) {
 			dependents, err := h.Dependents(ctx, e.EntityID, "depends_on")
 			if err != nil {
 				return nil, err
 			}
-			out := make([]EdgeAssertion, 0, len(dependents))
+			out := make([]rules.EdgeAssertion, 0, len(dependents))
 			for _, dep := range dependents {
-				out = append(out, EdgeAssertion{
+				out = append(out, rules.EdgeAssertion{
 					FromID:       e.EntityID,
 					ToID:         dep,
 					Relationship: "triggers",
@@ -158,9 +162,7 @@ func RetryStormTriggersDownstreamRule() Rule {
 // RecoveryClosesTriggersRule stamps valid_to on all active `triggers` edges
 // outgoing from an entity when that entity reports recovery — turns the
 // causality graph into a time-bounded record instead of monotonically growing.
-// Match fires for: MetricRecovered, HealthCheckPassed, UpstreamRecovered,
-// QueueDrained, AlertResolved.
-func RecoveryClosesTriggersRule() Rule {
+func RecoveryClosesTriggersRule() rules.Rule {
 	recoveryTypes := map[string]bool{
 		"MetricRecovered":   true,
 		"HealthCheckPassed": true,
@@ -168,14 +170,14 @@ func RecoveryClosesTriggersRule() Rule {
 		"QueueDrained":      true,
 		"AlertResolved":     true,
 	}
-	return Rule{
+	return rules.Rule{
 		Name:       "recovery_closes_triggers",
 		Confidence: 1.0,
-		Match: func(_ context.Context, e events.Event, _ *History) (bool, error) {
+		Match: func(_ context.Context, e events.Event, _ *rules.History) (bool, error) {
 			return recoveryTypes[e.EventType], nil
 		},
-		Close: func(_ context.Context, e events.Event, _ *History) ([]EdgeClosure, error) {
-			return []EdgeClosure{
+		Close: func(_ context.Context, e events.Event, _ *rules.History) ([]rules.EdgeClosure, error) {
+			return []rules.EdgeClosure{
 				{FromID: e.EntityID, Relationship: "triggers"},
 			}, nil
 		},
@@ -183,18 +185,16 @@ func RecoveryClosesTriggersRule() Rule {
 }
 
 // CascadeRiskRule derives a CascadeRiskDetected event on a fresh incident
-// entity whenever a HealthCheckFailed reports consecutive_failures >= 3. The
-// derived event lands on a unique entity (incident-<eventID>) so it never
-// conflicts with the cause service's version chain.
-func CascadeRiskRule() Rule {
+// entity whenever a HealthCheckFailed reports consecutive_failures >= 3.
+func CascadeRiskRule() rules.Rule {
 	type payload struct {
 		ConsecutiveFailures int    `json:"consecutive_failures"`
 		Check               string `json:"check"`
 	}
-	return Rule{
+	return rules.Rule{
 		Name:       "cascade_risk_detection",
 		Confidence: 0.75,
-		Match: func(_ context.Context, e events.Event, _ *History) (bool, error) {
+		Match: func(_ context.Context, e events.Event, _ *rules.History) (bool, error) {
 			if e.EventType != "HealthCheckFailed" {
 				return false, nil
 			}
@@ -204,11 +204,11 @@ func CascadeRiskRule() Rule {
 			}
 			return p.ConsecutiveFailures >= 3, nil
 		},
-		Derive: func(_ context.Context, e events.Event, _ *History) ([]DerivedEventSpec, error) {
+		Derive: func(_ context.Context, e events.Event, _ *rules.History) ([]rules.DerivedEventSpec, error) {
 			var p payload
 			_ = json.Unmarshal(e.Payload, &p)
 			incidentID := fmt.Sprintf("incident-%s", e.EventID.String()[:8])
-			return []DerivedEventSpec{
+			return []rules.DerivedEventSpec{
 				{
 					EventType:  "CascadeRiskDetected",
 					EntityType: "incident",

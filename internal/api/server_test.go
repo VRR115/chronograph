@@ -7,8 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"sort"
 	"testing"
 	"time"
@@ -18,21 +16,18 @@ import (
 	"github.com/udaykr117/chronograph/internal/api"
 	"github.com/udaykr117/chronograph/internal/events"
 	"github.com/udaykr117/chronograph/internal/rules"
+	"github.com/udaykr117/chronograph/internal/sre"
 	"github.com/udaykr117/chronograph/internal/storage"
+	"github.com/udaykr117/chronograph/internal/testutil"
 )
 
 // TestAPIEndToEnd seeds the SRE topology + an incident through the projection
 // store with rules attached, then drives every M8 endpoint against the
 // resulting state.
 func TestAPIEndToEnd(t *testing.T) {
-	databaseURL := os.Getenv("DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("set DATABASE_URL to run api integration tests")
-	}
-
 	ctx := context.Background()
-	pool := newAPITestPool(t, databaseURL)
-	engine := rules.NewEngine(rules.SRERules()...)
+	pool := testutil.NewPool(t)
+	engine := rules.NewEngine(sre.SRERules()...)
 	store := storage.NewProjectionStore(pool).WithRules(engine)
 
 	jetSeq := uint64(1)
@@ -192,6 +187,64 @@ func TestAPIEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("GET /entities/{id}/context (payment-api)", func(t *testing.T) {
+		var got storage.ContextView
+		doJSON(t, ts.URL+"/entities/payment-api/context", &got)
+
+		if got.Version != 5 {
+			t.Fatalf("version = %d, want 5", got.Version)
+		}
+		if got.LiveState["role"] != "payment-processor" {
+			t.Fatalf("role = %v, want payment-processor", got.LiveState["role"])
+		}
+		// Outgoing edges: payment-api depends_on postgres-main.
+		// The triggers edge to queue-worker is closed (HealthCheckPassed fired),
+		// so it should not appear in current-time relationships.
+		if !contains(got.Relationships["depends_on"], "postgres-main") {
+			t.Fatalf("missing depends_on postgres-main\ngot: %+v", got.Relationships)
+		}
+		if contains(got.Relationships["triggers"], "queue-worker") {
+			t.Fatalf("triggers->queue-worker should be closed at now\ngot: %+v", got.Relationships)
+		}
+		// Incoming edges: queue-worker depends_on payment-api — still active.
+		// The test scope only seeds 3 services, so gateway/monitors aren't
+		// part of this fixture.
+		if !contains(got.ReferencedBy["depends_on"], "queue-worker") {
+			t.Fatalf("missing referenced_by depends_on queue-worker\ngot: %+v", got.ReferencedBy)
+		}
+		// recent_events should include all 5 events on payment-api.
+		if len(got.RecentEvents) != 5 {
+			t.Fatalf("recent_events count = %d, want 5", len(got.RecentEvents))
+		}
+		// rule_fired: cascade_risk_detection (HealthCheckFailed v3 caused
+		// the derived CascadeRiskDetected event).
+		if !contains(got.RulesFired, "cascade_risk_detection") {
+			t.Fatalf("rules_fired missing cascade_risk_detection\ngot: %v", got.RulesFired)
+		}
+	})
+
+	t.Run("GET /entities/{id}/context ts=mid-incident", func(t *testing.T) {
+		atTS := retryStormTime.UTC().Add(1 * time.Millisecond).Format(time.RFC3339Nano)
+		var got storage.ContextView
+		doJSON(t, ts.URL+"/entities/payment-api/context?ts="+atTS, &got)
+		// At the moment of RetryStormDetected, the triggers edge to
+		// queue-worker is still active.
+		if !contains(got.Relationships["triggers"], "queue-worker") {
+			t.Fatalf("triggers->queue-worker should be active at incident time\ngot: %+v", got.Relationships)
+		}
+	})
+
+	t.Run("GET /entities/{id}/context 404", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/entities/does-not-exist/context")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", resp.StatusCode)
+		}
+	})
+
 	t.Run("GET /search?event_type=", func(t *testing.T) {
 		var got storage.SearchResult
 		doJSON(t, ts.URL+"/search?event_type=HealthCheckFailed", &got)
@@ -231,6 +284,15 @@ func doJSON(t *testing.T, url string, dst any) {
 	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
 		t.Fatalf("decode %s: %v", url, err)
 	}
+}
+
+func contains(slice []string, want string) bool {
+	for _, s := range slice {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 func dumpEdges(edges []storage.DownstreamEdge) string {
@@ -286,49 +348,3 @@ func mustEvent(t *testing.T, eventType, entityType, entityID string, version int
 	return ev
 }
 
-func newAPITestPool(t *testing.T, databaseURL string) *pgxpool.Pool {
-	t.Helper()
-	ctx := context.Background()
-
-	adminPool, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer adminPool.Close()
-
-	schemaName := fmt.Sprintf("chronograph_api_%d", time.Now().UnixNano())
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); err != nil {
-		t.Fatalf("drop: %v", err)
-	}
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA %s`, schemaName)); err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = adminPool.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName))
-	})
-
-	cfg, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = schemaName
-
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatalf("connect schema: %v", err)
-	}
-	t.Cleanup(pool.Close)
-
-	migrations, _ := filepath.Glob("../../migrations/*.up.sql")
-	sort.Strings(migrations)
-	for _, path := range migrations {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		if _, err := pool.Exec(ctx, string(raw)); err != nil {
-			t.Fatalf("apply %s: %v", path, err)
-		}
-	}
-	return pool
-}

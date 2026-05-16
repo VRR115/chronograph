@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/udaykr117/chronograph/internal/storage"
 )
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -123,6 +125,37 @@ func (s *Server) handleDownstream(w http.ResponseWriter, r *http.Request) {
 	view, err := s.store.Downstream(r.Context(), id, relationship, depth, asOf)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleEntityContext(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, errors.New("entity id required"))
+		return
+	}
+	opts := storage.ContextOptions{
+		EventLimit: intParam(r, "event_limit", 20),
+		ChainDepth: intParam(r, "chain_depth", 3),
+		ChainLimit: intParam(r, "chain_limit", 5),
+	}
+	if tsStr := r.URL.Query().Get("ts"); tsStr != "" {
+		ts, err := time.Parse(time.RFC3339, tsStr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid ts: %w", err))
+			return
+		}
+		opts.AsOf = ts
+	}
+	view, err := s.store.EntityContext(r.Context(), id, opts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if view == nil {
+		writeError(w, http.StatusNotFound, fmt.Errorf("entity %s not found", id))
 		return
 	}
 	writeJSON(w, http.StatusOK, view)

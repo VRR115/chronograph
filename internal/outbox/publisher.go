@@ -16,6 +16,23 @@ import (
 	"github.com/udaykr117/chronograph/internal/stream"
 )
 
+// maxAttempts caps how many times a single outbox row is retried before it
+// stops being picked up. After this, publish_error stays stamped and the row
+// stays unpublished — visible to operators but not consuming retry budget.
+const maxAttempts = 6
+
+// backoff is the wait between attempts. The Nth attempt (1-indexed) waits
+// backoff[N-1] before the next try, falling back to the last entry past the
+// table length. Matches the JetStream consumer ladder in spirit.
+var backoff = []time.Duration{
+	200 * time.Millisecond,
+	1 * time.Second,
+	5 * time.Second,
+	30 * time.Second,
+	2 * time.Minute,
+	10 * time.Minute,
+}
+
 // Publisher drains the transactional outbox into JetStream. Derived events
 // land in the outbox inside the same projection tx that wrote them, so
 // publishing is at-least-once: M4's processed_events PK absorbs dupes if a
@@ -47,7 +64,7 @@ func (p *Publisher) WithInterval(d time.Duration) *Publisher {
 }
 
 // Run polls the outbox until ctx is cancelled. Each tick drains in batches
-// until no rows remain, then waits for the next interval.
+// until no eligible rows remain, then waits for the next interval.
 func (p *Publisher) Run(ctx context.Context) error {
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
@@ -74,28 +91,33 @@ func (p *Publisher) Run(ctx context.Context) error {
 	}
 }
 
-// DrainBatch publishes one batch of pending outbox rows. Returns the number of
-// rows successfully published.
+// DrainBatch publishes one batch of pending outbox rows whose next_attempt_at
+// is now or in the past. Failures mark publish_error + bump attempt_count +
+// stamp next_attempt_at using the backoff ladder; rows that hit maxAttempts
+// stay in place but are excluded from future drains.
 func (p *Publisher) DrainBatch(ctx context.Context) (int, error) {
 	type pending struct {
 		outboxID uuid.UUID
 		raw      []byte
+		attempt  int
 	}
 
 	rows, err := p.pool.Query(ctx, `
-		SELECT outbox_id, event
+		SELECT outbox_id, event, attempt_count
 		FROM outbox
 		WHERE published_at IS NULL
+		  AND attempt_count < $2
+		  AND (next_attempt_at IS NULL OR next_attempt_at <= now())
 		ORDER BY created_at ASC
 		LIMIT $1
-	`, p.batchSize)
+	`, p.batchSize, maxAttempts)
 	if err != nil {
 		return 0, fmt.Errorf("query outbox: %w", err)
 	}
 	var batch []pending
 	for rows.Next() {
 		var item pending
-		if err := rows.Scan(&item.outboxID, &item.raw); err != nil {
+		if err := rows.Scan(&item.outboxID, &item.raw, &item.attempt); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -110,16 +132,19 @@ func (p *Publisher) DrainBatch(ctx context.Context) (int, error) {
 	for _, item := range batch {
 		var ev events.Event
 		if err := json.Unmarshal(item.raw, &ev); err != nil {
-			p.markPublishError(ctx, item.outboxID, err)
+			p.markFailure(ctx, item.outboxID, item.attempt+1, err)
 			continue
 		}
 		if err := p.publisher.Publish(ctx, ev); err != nil {
-			p.markPublishError(ctx, item.outboxID, err)
+			p.markFailure(ctx, item.outboxID, item.attempt+1, err)
 			continue
 		}
 		if _, err := p.pool.Exec(ctx, `
 			UPDATE outbox
-			SET published_at = now(), publish_error = NULL
+			SET published_at   = now(),
+			    publish_error  = NULL,
+			    attempt_count  = attempt_count + 1,
+			    next_attempt_at = NULL
 			WHERE outbox_id = $1
 		`, item.outboxID); err != nil {
 			return published, fmt.Errorf("mark published: %w", err)
@@ -129,6 +154,24 @@ func (p *Publisher) DrainBatch(ctx context.Context) (int, error) {
 	return published, nil
 }
 
-func (p *Publisher) markPublishError(ctx context.Context, id uuid.UUID, err error) {
-	_, _ = p.pool.Exec(ctx, `UPDATE outbox SET publish_error = $2 WHERE outbox_id = $1`, id, err.Error())
+func (p *Publisher) markFailure(ctx context.Context, id uuid.UUID, attempt int, err error) {
+	nextAttempt := time.Now().Add(backoffFor(attempt))
+	_, _ = p.pool.Exec(ctx, `
+		UPDATE outbox
+		SET publish_error  = $2,
+		    attempt_count  = $3,
+		    next_attempt_at = $4
+		WHERE outbox_id = $1
+	`, id, err.Error(), attempt, nextAttempt)
+}
+
+func backoffFor(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	idx := attempt - 1
+	if idx >= len(backoff) {
+		idx = len(backoff) - 1
+	}
+	return backoff[idx]
 }

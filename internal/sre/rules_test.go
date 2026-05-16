@@ -1,35 +1,29 @@
-package rules_test
+package sre_test
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/udaykr117/chronograph/internal/events"
 	"github.com/udaykr117/chronograph/internal/rules"
+	"github.com/udaykr117/chronograph/internal/sre"
 	"github.com/udaykr117/chronograph/internal/storage"
+	"github.com/udaykr117/chronograph/internal/testutil"
 )
 
 // TestSRERulesProduceEdgesAndLineage drives the SRE seed sequence through the
 // projection store with rules attached and asserts the typed graph + lineage
 // rows reflect the expected causal chain.
 func TestSRERulesProduceEdgesAndLineage(t *testing.T) {
-	databaseURL := os.Getenv("DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("set DATABASE_URL to run rules integration tests")
-	}
-
 	ctx := context.Background()
-	pool := newRulesTestPool(t, databaseURL)
-	engine := rules.NewEngine(rules.SRERules()...)
+	pool := testutil.NewPool(t)
+	engine := rules.NewEngine(sre.SRERules()...)
 	store := storage.NewProjectionStore(pool).WithRules(engine)
 
 	jetSeq := uint64(1)
@@ -203,53 +197,3 @@ func formatEdges(edges []edgeRow) string {
 	return strings.Join(lines, "\n")
 }
 
-func newRulesTestPool(t *testing.T, databaseURL string) *pgxpool.Pool {
-	t.Helper()
-	ctx := context.Background()
-
-	adminPool, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		t.Fatalf("connect to postgres: %v", err)
-	}
-	defer adminPool.Close()
-
-	schemaName := fmt.Sprintf("chronograph_rules_%d", time.Now().UnixNano())
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); err != nil {
-		t.Fatalf("drop schema: %v", err)
-	}
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA %s`, schemaName)); err != nil {
-		t.Fatalf("create schema: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = adminPool.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName))
-	})
-
-	cfg, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatalf("parse db url: %v", err)
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = schemaName
-
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatalf("connect schema: %v", err)
-	}
-	t.Cleanup(pool.Close)
-
-	migrationFiles, err := filepath.Glob("../../migrations/*.up.sql")
-	if err != nil {
-		t.Fatalf("glob migrations: %v", err)
-	}
-	sort.Strings(migrationFiles)
-	for _, path := range migrationFiles {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		if _, err := pool.Exec(ctx, string(raw)); err != nil {
-			t.Fatalf("apply %s: %v", path, err)
-		}
-	}
-
-	return pool
-}

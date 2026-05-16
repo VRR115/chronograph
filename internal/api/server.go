@@ -30,6 +30,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /entities/{id}/diff", s.handleEntityDiff)
 	mux.HandleFunc("GET /entities/{id}/causal-chain", s.handleCausalChain)
 	mux.HandleFunc("GET /entities/{id}/downstream", s.handleDownstream)
+	mux.HandleFunc("GET /entities/{id}/context", s.handleEntityContext)
 	mux.HandleFunc("GET /search", s.handleSearch)
 	return withMiddleware(mux)
 }

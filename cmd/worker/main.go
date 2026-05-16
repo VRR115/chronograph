@@ -13,6 +13,7 @@ import (
 
 	"github.com/udaykr117/chronograph/internal/outbox"
 	"github.com/udaykr117/chronograph/internal/rules"
+	"github.com/udaykr117/chronograph/internal/sre"
 	"github.com/udaykr117/chronograph/internal/storage"
 	"github.com/udaykr117/chronograph/internal/stream"
 	"github.com/udaykr117/chronograph/internal/worker"
@@ -57,7 +58,7 @@ func run() error {
 	}
 	defer nc.Close()
 
-	engine := rules.NewEngine(rules.SRERules()...)
+	engine := rules.NewEngine(sre.SRERules()...)
 	store := storage.NewProjectionStore(pool).WithRules(engine)
 	processor := worker.NewProcessor(store)
 
