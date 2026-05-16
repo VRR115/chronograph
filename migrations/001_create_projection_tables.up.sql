@@ -33,6 +33,20 @@ CREATE TABLE entities (
 );
 
 
+CREATE TABLE relationship_types (
+    name TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO relationship_types (name, description) VALUES
+    ('controls', 'Entity A governs behavior of entity B'),
+    ('triggers', 'Entity A causes events on entity B'),
+    ('feeds', 'Entity A is a data source for entity B'),
+    ('monitors', 'Entity A observes entity B'),
+    ('depends_on', 'Entity A cannot function without entity B');
+
+
 CREATE TABLE edges (
     edge_id UUID PRIMARY KEY,
     from_id TEXT NOT NULL,
@@ -41,7 +55,10 @@ CREATE TABLE edges (
     valid_from TIMESTAMPTZ NOT NULL,
     valid_to TIMESTAMPTZ,
     payload JSONB,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_edges_relationship_type
+        FOREIGN KEY (relationship)
+        REFERENCES relationship_types(name)
 );
 
 CREATE INDEX idx_edges_from_valid_time
@@ -49,6 +66,10 @@ CREATE INDEX idx_edges_from_valid_time
 
 CREATE INDEX idx_edges_to_id
     ON edges (to_id);
+
+CREATE UNIQUE INDEX idx_edges_active_unique
+    ON edges (from_id, to_id, relationship)
+    WHERE valid_to IS NULL;
 
 
 CREATE TABLE event_lineage (

@@ -10,6 +10,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
+
+	"github.com/udaykr117/chronograph/internal/outbox"
+	"github.com/udaykr117/chronograph/internal/rules"
 	"github.com/udaykr117/chronograph/internal/storage"
 	"github.com/udaykr117/chronograph/internal/stream"
 	"github.com/udaykr117/chronograph/internal/worker"
@@ -54,15 +57,26 @@ func run() error {
 	}
 	defer nc.Close()
 
-	store := storage.NewProjectionStore(pool)
+	engine := rules.NewEngine(rules.SRERules()...)
+	store := storage.NewProjectionStore(pool).WithRules(engine)
 	processor := worker.NewProcessor(store)
+
+	publisher, err := outbox.New(pool, nc)
+	if err != nil {
+		return fmt.Errorf("create outbox publisher: %w", err)
+	}
+	go func() {
+		if err := publisher.Run(ctx); err != nil {
+			log.Printf("outbox publisher stopped: %v", err)
+		}
+	}()
 
 	consumer, err := stream.NewConsumer(nc, durableName, processor.Handle)
 	if err != nil {
 		return fmt.Errorf("create stream consumer: %w", err)
 	}
 
-	log.Printf("worker started durable=%s nats_url=%s", durableName, natsURL)
+	log.Printf("worker started durable=%s nats_url=%s rules=%d", durableName, natsURL, len(engine.Rules()))
 	if err := consumer.Consume(ctx); err != nil {
 		return fmt.Errorf("consume events: %w", err)
 	}

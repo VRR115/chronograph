@@ -17,6 +17,7 @@ type Event struct {
 	Version       int             `json:"version"`
 	CorrelationID string          `json:"correlation_id,omitempty"`
 	CausationID   *uuid.UUID      `json:"causation_id,omitempty"`
+	DerivedBy     string          `json:"derived_by,omitempty"`
 	OccurredAt    time.Time       `json:"occurred_at"`
 	Payload       json.RawMessage `json:"payload"`
 }

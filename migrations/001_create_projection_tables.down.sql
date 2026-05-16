@@ -5,5 +5,6 @@ DROP TABLE IF EXISTS parked_events;
 DROP TABLE IF EXISTS processed_events;
 DROP TABLE IF EXISTS event_lineage;
 DROP TABLE IF EXISTS edges;
+DROP TABLE IF EXISTS relationship_types;
 DROP TABLE IF EXISTS entities;
 DROP TABLE IF EXISTS events;
