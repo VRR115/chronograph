@@ -69,6 +69,18 @@ func (e *Engine) Apply(ctx context.Context, tx pgx.Tx, cause events.Event) error
 				}
 			}
 		}
+
+		if rule.Close != nil {
+			closures, err := rule.Close(ctx, cause, h)
+			if err != nil {
+				return fmt.Errorf("rule %s close: %w", rule.Name, err)
+			}
+			for _, c := range closures {
+				if err := closeEdges(ctx, tx, c, cause.OccurredAt); err != nil {
+					return fmt.Errorf("rule %s close edge: %w", rule.Name, err)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -139,6 +151,24 @@ func insertOutbox(ctx context.Context, tx pgx.Tx, ev events.Event) error {
 	`, outboxID, ev.EventID, raw)
 	if err != nil {
 		return fmt.Errorf("insert outbox: %w", err)
+	}
+	return nil
+}
+
+// closeEdges stamps valid_to on every active edge matching the closure key.
+// If c.ToID is empty, every active edge with (FromID, Relationship) closes —
+// useful for recovery events that don't know specific downstreams.
+func closeEdges(ctx context.Context, tx pgx.Tx, c EdgeClosure, validTo time.Time) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE edges
+		SET valid_to = $4
+		WHERE from_id = $1
+		  AND relationship = $2
+		  AND ($3 = '' OR to_id = $3)
+		  AND valid_to IS NULL
+	`, c.FromID, c.Relationship, c.ToID, validTo)
+	if err != nil {
+		return fmt.Errorf("close edges: %w", err)
 	}
 	return nil
 }

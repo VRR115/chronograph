@@ -109,7 +109,18 @@ func (s *Server) handleDownstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	depth := intParam(r, "depth", 3)
-	view, err := s.store.Downstream(r.Context(), id, relationship, depth)
+
+	asOf := time.Now().UTC()
+	if tsStr := r.URL.Query().Get("ts"); tsStr != "" {
+		ts, err := time.Parse(time.RFC3339, tsStr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid ts: %w", err))
+			return
+		}
+		asOf = ts
+	}
+
+	view, err := s.store.Downstream(r.Context(), id, relationship, depth, asOf)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

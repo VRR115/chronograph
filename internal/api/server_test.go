@@ -63,9 +63,11 @@ func TestAPIEndToEnd(t *testing.T) {
 		"status": "degraded", "check": "db_connection", "consecutive_failures": 3,
 	})
 	apply(failV3)
-	apply(mustEvent(t, "RetryStormDetected", "service", "payment-api", 4, map[string]any{
+	retryStorm := mustEvent(t, "RetryStormDetected", "service", "payment-api", 4, map[string]any{
 		"status": "critical", "retries_per_second": 847,
-	}))
+	})
+	apply(retryStorm)
+	retryStormTime := retryStorm.OccurredAt
 	apply(mustEvent(t, "HealthCheckPassed", "service", "payment-api", 5, map[string]any{
 		"status": "healthy",
 	}))
@@ -152,12 +154,32 @@ func TestAPIEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("GET /entities/{id}/downstream", func(t *testing.T) {
+	t.Run("GET /entities/{id}/downstream now (after recovery)", func(t *testing.T) {
 		var got storage.DownstreamView
 		doJSON(t, ts.URL+"/entities/postgres-main/downstream?relationship=triggers&depth=3", &got)
-		// postgres-main triggers payment-api (rule 3) and queue-worker would
-		// only be reachable if rule 4 ran (RetryStormDetected on payment-api).
-		// We DID seed RetryStormDetected, so triggers chain should be 2 hops.
+		// At "now", HealthCheckPassed has fired and closed the
+		// payment-api -> queue-worker triggers edge. Only the
+		// postgres-main -> payment-api edge remains active.
+		seen := map[string]int{}
+		for _, e := range got.Edges {
+			seen[e.From+"->"+e.To] = e.Depth
+		}
+		if seen["postgres-main->payment-api"] != 1 {
+			t.Fatalf("postgres-main->payment-api depth = %d, want 1\nedges:\n%s", seen["postgres-main->payment-api"], dumpEdges(got.Edges))
+		}
+		if _, present := seen["payment-api->queue-worker"]; present {
+			t.Fatalf("payment-api->queue-worker should be closed by now\nedges:\n%s", dumpEdges(got.Edges))
+		}
+	})
+
+	t.Run("GET /entities/{id}/downstream ts=mid-incident (before recovery)", func(t *testing.T) {
+		// Point-in-time query: at the moment RetryStormDetected fired on
+		// payment-api, the triggers edge to queue-worker existed and the
+		// HealthCheckPassed recovery hadn't happened yet. M9's temporal
+		// filter should surface both hops of the chain.
+		atTS := retryStormTime.UTC().Add(1 * time.Millisecond).Format(time.RFC3339Nano)
+		var got storage.DownstreamView
+		doJSON(t, ts.URL+"/entities/postgres-main/downstream?relationship=triggers&depth=3&ts="+atTS, &got)
 		seen := map[string]int{}
 		for _, e := range got.Edges {
 			seen[e.From+"->"+e.To] = e.Depth
@@ -166,7 +188,7 @@ func TestAPIEndToEnd(t *testing.T) {
 			t.Fatalf("postgres-main->payment-api depth = %d, want 1\nedges:\n%s", seen["postgres-main->payment-api"], dumpEdges(got.Edges))
 		}
 		if seen["payment-api->queue-worker"] != 2 {
-			t.Fatalf("payment-api->queue-worker depth = %d, want 2\nedges:\n%s", seen["payment-api->queue-worker"], dumpEdges(got.Edges))
+			t.Fatalf("payment-api->queue-worker depth = %d, want 2 (point-in-time)\nedges:\n%s", seen["payment-api->queue-worker"], dumpEdges(got.Edges))
 		}
 	})
 

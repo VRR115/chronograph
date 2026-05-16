@@ -94,11 +94,13 @@ type DownstreamEdge struct {
 	Depth        int     `json:"depth"`
 }
 
-// DownstreamView is the result of a typed BFS over edges.
+// DownstreamView is the result of a typed BFS over edges, optionally as of a
+// past timestamp (point-in-time graph).
 type DownstreamView struct {
 	EntityID     string           `json:"entity_id"`
 	Relationship string           `json:"relationship"`
 	Depth        int              `json:"depth"`
+	AsOf         time.Time        `json:"as_of"`
 	Edges        []DownstreamEdge `json:"edges"`
 	Truncated    bool             `json:"truncated"`
 }
@@ -334,14 +336,19 @@ func (s *ProjectionStore) CausalChain(ctx context.Context, entityID string, dept
 }
 
 // Downstream performs a typed BFS through edges from entityID following a
-// single relationship label, with cycle protection and depth cap.
-func (s *ProjectionStore) Downstream(ctx context.Context, entityID, relationship string, depth int) (*DownstreamView, error) {
+// single relationship label, with cycle protection and depth cap. The asOf
+// timestamp filters edges by their valid_from / valid_to window — pass
+// time.Now() for the current graph, or a past timestamp for point-in-time.
+func (s *ProjectionStore) Downstream(ctx context.Context, entityID, relationship string, depth int, asOf time.Time) (*DownstreamView, error) {
 	if depth < 1 {
 		depth = 1
 	}
 	const hardCap = 64
 	if depth > hardCap {
 		depth = hardCap
+	}
+	if asOf.IsZero() {
+		asOf = time.Now().UTC()
 	}
 	rows, err := s.pool.Query(ctx, `
 		WITH RECURSIVE traversal AS (
@@ -350,7 +357,10 @@ func (s *ProjectionStore) Downstream(ctx context.Context, entityID, relationship
 				1 AS depth,
 				ARRAY[e.from_id, e.to_id] AS path
 			FROM edges e
-			WHERE e.from_id = $1 AND e.relationship = $2 AND e.valid_to IS NULL
+			WHERE e.from_id = $1
+			  AND e.relationship = $2
+			  AND e.valid_from <= $4
+			  AND (e.valid_to IS NULL OR e.valid_to > $4)
 
 			UNION ALL
 
@@ -362,13 +372,14 @@ func (s *ProjectionStore) Downstream(ctx context.Context, entityID, relationship
 			JOIN edges e
 			  ON e.from_id = t.to_id
 			 AND e.relationship = t.relationship
-			 AND e.valid_to IS NULL
+			 AND e.valid_from <= $4
+			 AND (e.valid_to IS NULL OR e.valid_to > $4)
 			WHERE t.depth < $3 AND NOT (e.to_id = ANY(t.path))
 		)
 		SELECT from_id, to_id, relationship, confidence, support_count, depth
 		FROM traversal
 		ORDER BY depth ASC, from_id ASC, to_id ASC
-	`, entityID, relationship, depth)
+	`, entityID, relationship, depth, asOf)
 	if err != nil {
 		return nil, fmt.Errorf("walk downstream: %w", err)
 	}
@@ -398,6 +409,7 @@ func (s *ProjectionStore) Downstream(ctx context.Context, entityID, relationship
 		EntityID:     entityID,
 		Relationship: relationship,
 		Depth:        depth,
+		AsOf:         asOf,
 		Edges:        edges,
 		Truncated:    truncated,
 	}, nil

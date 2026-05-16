@@ -18,6 +18,7 @@ func SRERules() []Rule {
 		DBLatencyTriggersDependentsRule(),
 		RetryStormTriggersDownstreamRule(),
 		CascadeRiskRule(),
+		RecoveryClosesTriggersRule(),
 	}
 }
 
@@ -150,6 +151,33 @@ func RetryStormTriggersDownstreamRule() Rule {
 				})
 			}
 			return out, nil
+		},
+	}
+}
+
+// RecoveryClosesTriggersRule stamps valid_to on all active `triggers` edges
+// outgoing from an entity when that entity reports recovery — turns the
+// causality graph into a time-bounded record instead of monotonically growing.
+// Match fires for: MetricRecovered, HealthCheckPassed, UpstreamRecovered,
+// QueueDrained, AlertResolved.
+func RecoveryClosesTriggersRule() Rule {
+	recoveryTypes := map[string]bool{
+		"MetricRecovered":   true,
+		"HealthCheckPassed": true,
+		"UpstreamRecovered": true,
+		"QueueDrained":      true,
+		"AlertResolved":     true,
+	}
+	return Rule{
+		Name:       "recovery_closes_triggers",
+		Confidence: 1.0,
+		Match: func(_ context.Context, e events.Event, _ *History) (bool, error) {
+			return recoveryTypes[e.EventType], nil
+		},
+		Close: func(_ context.Context, e events.Event, _ *History) ([]EdgeClosure, error) {
+			return []EdgeClosure{
+				{FromID: e.EntityID, Relationship: "triggers"},
+			}, nil
 		},
 	}
 }
