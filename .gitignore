@@ -1,2 +1,5 @@
 .nats
 a.txt
+/agent
+.env
+/bin/
