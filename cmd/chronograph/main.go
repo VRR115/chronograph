@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -27,6 +28,11 @@ import (
 
 func init() {
 	storage.SetEmbeddedMigrations(chronograph.Migrations)
+	// Mount the embedded UI directory on the API server. Stripping the leading
+	// "web" prefix so /app.js maps to web/app.js inside the embed.
+	if sub, err := fs.Sub(chronograph.WebUI, "web"); err == nil {
+		api.SetWebUI(sub)
+	}
 }
 
 func main() {

@@ -161,6 +161,34 @@ func (s *Server) handleEntityContext(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, view)
 }
 
+func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	var asOf time.Time
+	if tsStr := r.URL.Query().Get("ts"); tsStr != "" {
+		ts, err := time.Parse(time.RFC3339, tsStr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid ts: %w", err))
+			return
+		}
+		asOf = ts
+	}
+	view, err := s.store.Graph(r.Context(), asOf)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
+	limit := intParam(r, "limit", 200)
+	view, err := s.store.Timeline(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	eventType := r.URL.Query().Get("event_type")
 	entityID := r.URL.Query().Get("entity_id")

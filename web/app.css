@@ -1,0 +1,161 @@
+/* Dark, minimal — no framework. Designed for one-screen demo. */
+:root {
+  --bg: #0e1116;
+  --bg-soft: #161b22;
+  --bg-card: #1c2230;
+  --border: #2a3140;
+  --fg: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --healthy: #3fb950;
+  --degraded: #d29922;
+  --critical: #f85149;
+  --recovered: #58a6ff;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+.muted { color: var(--muted); }
+.hidden { display: none !important; }
+
+header {
+  display: flex; align-items: center;
+  padding: 10px 16px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.stats {
+  display: flex; gap: 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.stats b { color: var(--fg); font-weight: 600; }
+.brand { display: flex; align-items: center; gap: 8px; }
+.logo { font-size: 18px; }
+
+.scrubber-wrap {
+  display: flex; align-items: center; gap: 12px;
+  flex: 1; max-width: 700px;
+}
+#scrubber {
+  flex: 1;
+  accent-color: var(--accent);
+}
+#ts-label { min-width: 220px; text-align: right; }
+
+.btn {
+  background: var(--bg-card);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  font: inherit;
+}
+.btn:hover { border-color: var(--accent); }
+.btn-icon {
+  position: absolute; top: 8px; right: 8px;
+  background: transparent; color: var(--muted);
+  border: none; font-size: 20px; cursor: pointer;
+  line-height: 1;
+}
+.btn-icon:hover { color: var(--fg); }
+
+main {
+  display: flex;
+  height: calc(100% - 50px);
+  position: relative;
+}
+
+.legend {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  background: rgba(22, 27, 34, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  backdrop-filter: blur(4px);
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 4px 14px;
+  pointer-events: none;
+}
+.legend .chip {
+  display: inline-block;
+  width: 14px; height: 10px;
+  background: #1c2230;
+  border: 2px solid transparent;
+  border-radius: 3px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.legend .chip.diamond {
+  transform: rotate(45deg);
+  width: 9px; height: 9px;
+  border-radius: 1px;
+}
+
+#cy {
+  flex: 1;
+  background:
+    radial-gradient(circle at 1px 1px, rgba(255,255,255,0.05) 1px, transparent 0)
+    0 0 / 24px 24px,
+    var(--bg);
+}
+
+.panel {
+  position: relative;
+  width: 380px;
+  background: var(--bg-soft);
+  border-left: 1px solid var(--border);
+  padding: 16px 18px;
+  overflow-y: auto;
+}
+.panel h2 {
+  margin: 0 0 4px 0; font-size: 18px;
+}
+.panel h3 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin: 18px 0 6px;
+}
+.panel pre {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.panel ul, .panel ol {
+  margin: 0; padding: 0; list-style: none;
+}
+.panel ul li, .panel .events li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+.panel ul li:last-child, .panel .events li:last-child { border-bottom: 0; }
+.events li {
+  display: flex; justify-content: space-between; gap: 12px;
+  font-size: 12px;
+}
+.events .ev-type { color: var(--fg); }
+.events .ev-ts { color: var(--muted); font-family: ui-monospace, monospace; }

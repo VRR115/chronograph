@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log"
 	"net/http"
 	"time"
@@ -11,6 +12,15 @@ import (
 
 	"github.com/udaykr117/chronograph/internal/storage"
 )
+
+// staticFS holds the embedded web UI. cmd/chronograph wires this via
+// SetWebUI at startup so the api package stays free of the embed dependency
+// (lets tests run without baking the UI in).
+var staticFS fs.FS
+
+// SetWebUI registers the filesystem served at /. Pass the result of
+// fs.Sub(chronograph.WebUI, "web") so paths are relative to the directory.
+func SetWebUI(f fs.FS) { staticFS = f }
 
 // Server wraps the read-side projection store behind HTTP handlers.
 type Server struct {
@@ -31,7 +41,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /entities/{id}/causal-chain", s.handleCausalChain)
 	mux.HandleFunc("GET /entities/{id}/downstream", s.handleDownstream)
 	mux.HandleFunc("GET /entities/{id}/context", s.handleEntityContext)
+	mux.HandleFunc("GET /graph", s.handleGraph)
+	mux.HandleFunc("GET /timeline", s.handleTimeline)
 	mux.HandleFunc("GET /search", s.handleSearch)
+	if staticFS != nil {
+		// Serve UI on /, /app.js, /app.css, /index.html. The Go 1.22 mux
+		// treats "/" as a catch-all only when no more specific pattern wins,
+		// so the explicit API routes above still take precedence.
+		mux.Handle("GET /", http.FileServer(http.FS(staticFS)))
+	}
 	return withMiddleware(mux)
 }
 

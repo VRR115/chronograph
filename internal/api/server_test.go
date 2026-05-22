@@ -268,6 +268,84 @@ func TestAPIEndToEnd(t *testing.T) {
 			t.Fatalf("status = %d, want 400", resp.StatusCode)
 		}
 	})
+
+	t.Run("GET /graph (live)", func(t *testing.T) {
+		var got storage.GraphView
+		doJSON(t, ts.URL+"/graph", &got)
+		// 3 entities seeded: postgres-main, payment-api, queue-worker.
+		ids := map[string]bool{}
+		for _, n := range got.Nodes {
+			ids[n.EntityID] = true
+		}
+		for _, want := range []string{"postgres-main", "payment-api", "queue-worker"} {
+			if !ids[want] {
+				t.Fatalf("missing node %q\ngot: %v", want, ids)
+			}
+		}
+		// At "now" the triggers edge payment-api->queue-worker is closed by
+		// HealthCheckPassed. depends_on edges + the postgres->payment triggers
+		// edge remain. Check the closed edge is gone.
+		for _, e := range got.Edges {
+			if e.From == "payment-api" && e.To == "queue-worker" && e.Relationship == "triggers" && e.ValidTo == nil {
+				t.Fatalf("triggers payment-api->queue-worker should be closed at now\nedge: %+v", e)
+			}
+		}
+	})
+
+	t.Run("GET /graph?ts=mid-incident", func(t *testing.T) {
+		atTS := retryStormTime.UTC().Add(1 * time.Millisecond).Format(time.RFC3339Nano)
+		var got storage.GraphView
+		doJSON(t, ts.URL+"/graph?ts="+atTS, &got)
+		// At incident time the triggers edge is still open.
+		found := false
+		for _, e := range got.Edges {
+			if e.From == "payment-api" && e.To == "queue-worker" && e.Relationship == "triggers" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("triggers payment-api->queue-worker should be present at incident time")
+		}
+		// payment-api at incident time should be at version >= 4 (the storm
+		// landed at v4; recovery v5 happens later).
+		for _, n := range got.Nodes {
+			if n.EntityID == "payment-api" && n.Version < 4 {
+				t.Fatalf("payment-api version at mid-incident = %d, want >= 4", n.Version)
+			}
+		}
+	})
+
+	t.Run("GET /graph?ts=invalid", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/graph?ts=not-a-time")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+	})
+
+	t.Run("GET /timeline", func(t *testing.T) {
+		var got storage.TimelineView
+		doJSON(t, ts.URL+"/timeline", &got)
+		if got.Count < 7 {
+			// 7 originals + at least one derived from rule firing.
+			t.Fatalf("timeline count = %d, want >= 7", got.Count)
+		}
+		if len(got.Markers) != got.Count {
+			t.Fatalf("markers = %d, want %d (count)", len(got.Markers), got.Count)
+		}
+		if !got.First.Before(got.Last) && !got.First.Equal(got.Last) {
+			t.Fatalf("first %s should be <= last %s", got.First, got.Last)
+		}
+		// Markers should be chronological.
+		for i := 1; i < len(got.Markers); i++ {
+			if got.Markers[i].Timestamp.Before(got.Markers[i-1].Timestamp) {
+				t.Fatalf("markers not sorted at i=%d: %s before %s", i, got.Markers[i].Timestamp, got.Markers[i-1].Timestamp)
+			}
+		}
+	})
 }
 
 func doJSON(t *testing.T, url string, dst any) {

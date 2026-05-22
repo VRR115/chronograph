@@ -1,15 +1,16 @@
-.PHONY: build worker api seed reset demo agent test help
+.PHONY: build worker api seed reset demo agent test ui open help
 
 # Default target: list available recipes.
 help:
 	@echo "ChronoGraph make targets:"
 	@echo "  build   — compile every binary under cmd/ into ./bin"
-	@echo "  api     — run the read-side HTTP server (port 8080)"
+	@echo "  api     — run the HTTP server + embedded UI (http://localhost:8080)"
 	@echo "  worker  — run the projection worker (consumes JetStream)"
 	@echo "  seed    — load demo SRE incident data"
 	@echo "  reset   — drop and re-run migrations"
-	@echo "  demo    — seed + run the Claude agent against payment-api"
-	@echo "  agent   — run the Claude agent (override ENTITY=foo to pick another)"
+	@echo "  ui      — open http://localhost:8080 in your browser"
+	@echo "  demo    — seed + run the Gemini agent against payment-api"
+	@echo "  agent   — run the Gemini agent (override ENTITY=foo to pick another)"
 	@echo "  test    — go test ./..."
 
 build:
@@ -44,3 +45,9 @@ agent:
 
 test:
 	go test ./...
+
+# Opens the embedded UI. macOS uses `open`; Linux uses `xdg-open`.
+ui:
+	@(open http://localhost:8080 2>/dev/null) || \
+		(xdg-open http://localhost:8080 2>/dev/null) || \
+		echo "open http://localhost:8080 in your browser"

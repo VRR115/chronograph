@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ChronoGraph · time-travel projection</title>
+    <link rel="stylesheet" href="/app.css" />
+    <!-- Cytoscape via CDN: no build step, no npm. -->
+    <script src="https://unpkg.com/cytoscape@3.30.4/dist/cytoscape.min.js"></script>
+    <script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
+    <script src="https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="logo">⏲</span>
+        <strong>ChronoGraph</strong>
+        <span class="muted">— time-travel projection</span>
+      </div>
+      <div class="stats" id="stats" title="Live counts">
+        <span><b id="stat-nodes">—</b> nodes</span>
+        <span><b id="stat-events">—</b> events</span>
+        <span><b id="stat-incidents">—</b> open incidents</span>
+      </div>
+      <div class="scrubber-wrap">
+        <button id="btn-play" title="Auto-advance scrubber" class="btn">▶</button>
+        <button id="btn-live" title="Reset to now" class="btn">Now</button>
+        <input id="scrubber" type="range" min="0" max="100" value="100" step="1" />
+        <span id="ts-label" class="muted mono">—</span>
+      </div>
+    </header>
+
+    <main>
+      <div id="cy"></div>
+
+      <div class="legend" title="Node status colors">
+        <div><span class="chip" style="border-color:#2ea043"></span> healthy</div>
+        <div><span class="chip" style="border-color:#bb8009"></span> degraded</div>
+        <div><span class="chip" style="border-color:#da3633"></span> critical</div>
+        <div><span class="chip" style="border-color:#a371f7"></span> firing</div>
+        <div><span class="chip" style="border-color:#388bfd"></span> resolved</div>
+        <div><span class="chip diamond" style="border-color:#da3633"></span> incident (open)</div>
+      </div>
+
+      <aside id="panel" class="panel hidden">
+        <button id="panel-close" class="btn-icon" title="Close">×</button>
+        <h2 id="panel-title">—</h2>
+        <div class="muted mono" id="panel-meta">—</div>
+        <h3>State</h3>
+        <pre id="panel-state" class="mono">—</pre>
+        <h3>Rules fired</h3>
+        <ul id="panel-rules"><li class="muted">none</li></ul>
+        <h3>Recent events</h3>
+        <ol id="panel-events" class="events"></ol>
+      </aside>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
