@@ -30,6 +30,12 @@ func NewProjectionStore(pool *pgxpool.Pool) *ProjectionStore {
 	return &ProjectionStore{pool: pool, snapshotInterval: DefaultSnapshotInterval}
 }
 
+// Ping verifies the database connection is alive. /healthz uses this so the
+// API reports degraded when Postgres is unreachable instead of a blind 200.
+func (s *ProjectionStore) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
 // WithRules attaches a rules engine to the store. Returns the store for chaining.
 // Passing nil disables rule execution.
 func (s *ProjectionStore) WithRules(r RuleApplier) *ProjectionStore {

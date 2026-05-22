@@ -77,10 +77,22 @@ func TestAPIEndToEnd(t *testing.T) {
 	t.Cleanup(ts.Close)
 
 	t.Run("GET /healthz", func(t *testing.T) {
-		var got map[string]string
+		var got map[string]any
 		doJSON(t, ts.URL+"/healthz", &got)
 		if got["status"] != "ok" {
-			t.Fatalf("status = %q, want ok", got["status"])
+			t.Fatalf("status = %v, want ok", got["status"])
+		}
+		// Per-component check: postgres must report ok with a latency ms.
+		checks, _ := got["checks"].(map[string]any)
+		if checks == nil {
+			t.Fatalf("missing checks map: %+v", got)
+		}
+		pg, _ := checks["postgres"].(map[string]any)
+		if pg == nil {
+			t.Fatalf("missing postgres check: %+v", checks)
+		}
+		if pg["status"] != "ok" {
+			t.Fatalf("postgres status = %v, want ok", pg["status"])
 		}
 	})
 
@@ -323,6 +335,31 @@ func TestAPIEndToEnd(t *testing.T) {
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+	})
+
+	t.Run("GET /healthz reports 503 when db is down", func(t *testing.T) {
+		// Spin up a fresh server backed by a pool pointed at a closed port.
+		// Existing `ts` server stays healthy for the rest of the suite.
+		badCfg, _ := pgxpool.ParseConfig("postgres://nobody@127.0.0.1:1/none?sslmode=disable&connect_timeout=1")
+		badPool, _ := pgxpool.NewWithConfig(ctx, badCfg)
+		defer badPool.Close()
+		badSrv := api.NewServer(badPool)
+		badTs := httptest.NewServer(badSrv.Handler())
+		defer badTs.Close()
+
+		resp, err := http.Get(badTs.URL + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", resp.StatusCode)
+		}
+		var got map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&got)
+		if got["status"] != "degraded" {
+			t.Fatalf("status = %v, want degraded", got["status"])
 		}
 	})
 

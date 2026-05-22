@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -152,16 +153,44 @@ func runReplay(ctx context.Context, args []string) error {
 	return nil
 }
 
+// openPool builds a pgxpool with explicit sizing. Default (max(4, NumCPU)) is
+// fine for dev but undersized for a production projection store that fans out
+// HTTP reads + worker projections + outbox drains. MaxConnIdleTime keeps the
+// pool from holding sockets open against PgBouncer / RDS proxy idle timeouts.
 func openPool(ctx context.Context) (*pgxpool.Pool, error) {
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	cfg.MaxConns = int32(envIntOr("DB_MAX_CONNS", 25))
+	cfg.MinConns = int32(envIntOr("DB_MIN_CONNS", 2))
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.MaxConnLifetime = 1 * time.Hour
+	cfg.HealthCheckPeriod = 30 * time.Second
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect to postgres: %w", err)
 	}
 	return pool, nil
+}
+
+// envIntOr reads an int env var with a fallback, falling back silently on
+// parse errors so a typo can't crash startup.
+func envIntOr(key string, fallback int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
 }
 
 func openNATS() (*nats.Conn, error) {

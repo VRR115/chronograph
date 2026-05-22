@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +12,34 @@ import (
 	"github.com/udaykr117/chronograph/internal/storage"
 )
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 1*time.Second)
+	defer cancel()
+
+	checks := map[string]any{}
+	overall := "ok"
+	code := http.StatusOK
+
+	start := time.Now()
+	if err := s.store.Ping(ctx); err != nil {
+		checks["postgres"] = map[string]any{
+			"status":  "down",
+			"error":   err.Error(),
+			"checked": time.Since(start).Milliseconds(),
+		}
+		overall = "degraded"
+		code = http.StatusServiceUnavailable
+	} else {
+		checks["postgres"] = map[string]any{
+			"status":  "ok",
+			"checked": time.Since(start).Milliseconds(),
+		}
+	}
+
+	writeJSON(w, code, map[string]any{
+		"status": overall,
+		"checks": checks,
+	})
 }
 
 func (s *Server) handleEntity(w http.ResponseWriter, r *http.Request) {

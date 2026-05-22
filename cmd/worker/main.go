@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -46,7 +47,18 @@ func run() error {
 		durableName = defaultDurableName
 	}
 
-	pool, err := pgxpool.New(ctx, databaseURL)
+	// Pool sized for a single worker that does ~1 tx per event. 10 conns is
+	// plenty; smaller than the API since the worker doesn't fan out reads.
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	cfg.MaxConns = 10
+	cfg.MinConns = 1
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.MaxConnLifetime = 1 * time.Hour
+	cfg.HealthCheckPeriod = 30 * time.Second
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("connect to postgres: %w", err)
 	}
@@ -56,7 +68,14 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("connect to nats: %w", err)
 	}
-	defer nc.Close()
+	// Drain (not Close) so pending acks + outbox publishes flush before the
+	// connection is torn down. Close cuts the socket immediately and can lose
+	// in-flight acks; Drain waits for them then closes.
+	defer func() {
+		if err := nc.Drain(); err != nil {
+			log.Printf("nats drain: %v", err)
+		}
+	}()
 
 	engine := rules.NewEngine(sre.SRERules()...)
 	store := storage.NewProjectionStore(pool).WithRules(engine)
