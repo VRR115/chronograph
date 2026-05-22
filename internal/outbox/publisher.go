@@ -63,12 +63,27 @@ func (p *Publisher) WithInterval(d time.Duration) *Publisher {
 	return p
 }
 
+// drainErrorBackoff caps wait between repeated drain failures at 30s. Resets
+// on first success. Keeps the log readable when Postgres is down — without
+// this, the 200ms ticker spams ~5 errors/sec into the log forever.
+var drainErrorBackoff = []time.Duration{
+	500 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+	5 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
+
 // Run polls the outbox until ctx is cancelled. Each tick drains in batches
-// until no eligible rows remain, then waits for the next interval.
+// until no eligible rows remain, then waits for the next interval. Consecutive
+// errors trigger an exponential backoff so a downed Postgres doesn't fill the
+// log with reconnect noise.
 func (p *Publisher) Run(ctx context.Context) error {
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
 
+	consecutiveErrs := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -80,14 +95,48 @@ func (p *Publisher) Run(ctx context.Context) error {
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 						return nil
 					}
-					log.Printf("outbox: drain error: %v", err)
+					consecutiveErrs++
+					wait := errorBackoff(consecutiveErrs)
+					log.Printf("outbox: drain error (attempt=%d, sleeping %s): %v", consecutiveErrs, wait, err)
+					if !sleepCtx(ctx, wait) {
+						return nil
+					}
 					break
 				}
+				consecutiveErrs = 0
 				if n == 0 {
 					break
 				}
 			}
 		}
+	}
+}
+
+// errorBackoff returns the wait duration for the Nth consecutive failure.
+// Clamps to the last entry past the table length.
+func errorBackoff(consecutive int) time.Duration {
+	if consecutive < 1 {
+		return 0
+	}
+	idx := consecutive - 1
+	if idx >= len(drainErrorBackoff) {
+		idx = len(drainErrorBackoff) - 1
+	}
+	return drainErrorBackoff[idx]
+}
+
+// sleepCtx waits d, returning false if ctx is cancelled before that.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 

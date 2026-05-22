@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -107,21 +108,25 @@ func (c *Consumer) Consume(ctx context.Context) error {
 func (c *Consumer) handleMessage(ctx context.Context, msg jetstream.Msg) {
 	var event events.Event
 	if err := json.Unmarshal(msg.Data(), &event); err != nil {
+		log.Printf("consumer: nak (decode failed): %v", err)
 		_ = msg.Nak()
 		return
 	}
 	if err := events.Validate(event); err != nil {
+		log.Printf("consumer: nak (validate failed) event_id=%s: %v", event.EventID, err)
 		_ = msg.Nak()
 		return
 	}
 
 	metadata, err := msg.Metadata()
 	if err != nil {
+		log.Printf("consumer: nak (metadata unavailable) event_id=%s: %v", event.EventID, err)
 		_ = msg.Nak()
 		return
 	}
 	jetSeq := metadata.Sequence.Stream
 	if err := c.handler(ctx, event, jetSeq); err != nil {
+		log.Printf("consumer: nak (handler failed) event_id=%s jet_seq=%d: %v", event.EventID, jetSeq, err)
 		_ = msg.Nak()
 		return
 	}
