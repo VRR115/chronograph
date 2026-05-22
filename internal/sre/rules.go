@@ -41,7 +41,7 @@ func ServiceDependsOnRule() rules.Rule {
 			}
 			var p payload
 			if err := json.Unmarshal(e.Payload, &p); err != nil {
-				return false, nil
+				return false, fmt.Errorf("service_depends_on payload: %w", err)
 			}
 			return p.DependsOn != "", nil
 		},
@@ -72,7 +72,7 @@ func GatewayMonitorsServicesRule() rules.Rule {
 			}
 			var p payload
 			if err := json.Unmarshal(e.Payload, &p); err != nil {
-				return false, nil
+				return false, fmt.Errorf("gateway_monitors_services payload: %w", err)
 			}
 			return len(p.Monitors) > 0, nil
 		},
@@ -110,7 +110,7 @@ func DBLatencyTriggersDependentsRule() rules.Rule {
 			}
 			var p payload
 			if err := json.Unmarshal(e.Payload, &p); err != nil {
-				return false, nil
+				return false, fmt.Errorf("db_latency_triggers_dependents payload: %w", err)
 			}
 			return p.Metric == "p99_query_latency_ms", nil
 		},
@@ -200,7 +200,7 @@ func CascadeRiskRule() rules.Rule {
 			}
 			var p payload
 			if err := json.Unmarshal(e.Payload, &p); err != nil {
-				return false, nil
+				return false, fmt.Errorf("cascade_risk_detection payload: %w", err)
 			}
 			return p.ConsecutiveFailures >= 3, nil
 		},

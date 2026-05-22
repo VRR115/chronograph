@@ -169,7 +169,7 @@ func openNATS() (*nats.Conn, error) {
 
 func runSeed(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
-	reset := fs.Bool("reset", false, "purge stream and reset projections before seeding")
+	reset := fs.Bool("reset", false, "purge stream and reset projections before seeding (stop the worker first to avoid in-flight events landing post-truncate)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

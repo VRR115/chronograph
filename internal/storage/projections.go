@@ -42,7 +42,7 @@ func (s *ProjectionStore) ApplyEvent(ctx context.Context, event events.Event, je
 	}
 	defer tx.Rollback(ctx)
 
-	status, err := applyEventTx(ctx, tx, event, jetSeq)
+	status, err := applyEventTx(ctx, tx, event, jetSeq, s.snapshotInterval)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -61,7 +61,7 @@ func (s *ProjectionStore) ApplyEvent(ctx context.Context, event events.Event, je
 	return ApplyResult{Status: status}, nil
 }
 
-func applyEventTx(ctx context.Context, tx pgx.Tx, event events.Event, jetSeq uint64) (ApplyStatus, error) {
+func applyEventTx(ctx context.Context, tx pgx.Tx, event events.Event, jetSeq uint64, snapshotInterval int) (ApplyStatus, error) {
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO processed_events (event_id)
 		VALUES ($1)
@@ -132,23 +132,18 @@ func applyEventTx(ctx context.Context, tx pgx.Tx, event events.Event, jetSeq uin
 	if err := writeLineageIfDerived(ctx, tx, event); err != nil {
 		return "", err
 	}
-	if err := maybeWriteSnapshot(ctx, tx, event, jetSeq); err != nil {
+	if err := maybeWriteSnapshot(ctx, tx, event, jetSeq, snapshotInterval); err != nil {
 		return "", err
 	}
 	return ApplyStatusApplied, nil
 }
 
-// snapshotInterval is the per-entity version cadence at which we write a
-// snapshot row. Bounds EntityStateAt replay cost to ~N event merges. Demo
-// entities never reach this version count, so the table stays empty until a
-// real workload exercises it.
-const snapshotInterval = 50
-
 // maybeWriteSnapshot persists the current entity state every snapshotInterval
 // versions. snapshot_at is set to the cause event's OccurredAt so replay
-// produces identical snapshots to the original run.
-func maybeWriteSnapshot(ctx context.Context, tx pgx.Tx, event events.Event, jetSeq uint64) error {
-	if event.Version%snapshotInterval != 0 {
+// produces identical snapshots to the original run. interval <= 0 disables
+// snapshot writes (used by tests).
+func maybeWriteSnapshot(ctx context.Context, tx pgx.Tx, event events.Event, jetSeq uint64, interval int) error {
+	if interval <= 0 || event.Version%interval != 0 {
 		return nil
 	}
 	var stateBytes []byte
@@ -166,6 +161,7 @@ func maybeWriteSnapshot(ctx context.Context, tx pgx.Tx, event events.Event, jetS
 			snapshot_at, state, last_event_id, last_jet_seq
 		)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (entity_id, version) DO NOTHING
 	`,
 		snapID, event.EntityID, event.EntityType, event.Version,
 		event.OccurredAt, stateBytes, event.EventID, jetSeq,
@@ -249,6 +245,9 @@ func (s *ProjectionStore) applyParkedIfReady(ctx context.Context, tx pgx.Tx, ent
 	}
 	if err := writeLineageIfDerived(ctx, tx, event); err != nil {
 		return fmt.Errorf("apply parked lineage: %w", err)
+	}
+	if err := maybeWriteSnapshot(ctx, tx, event, jetSeq, s.snapshotInterval); err != nil {
+		return fmt.Errorf("apply parked snapshot: %w", err)
 	}
 	if err := s.runRules(ctx, tx, event); err != nil {
 		return fmt.Errorf("apply parked rules: %w", err)

@@ -155,14 +155,18 @@ func (p *Publisher) DrainBatch(ctx context.Context) (int, error) {
 }
 
 func (p *Publisher) markFailure(ctx context.Context, id uuid.UUID, attempt int, err error) {
-	nextAttempt := time.Now().Add(backoffFor(attempt))
+	// Use Postgres's now() so we don't mix Go wall-clock with Postgres clock —
+	// both the WHERE filter in DrainBatch and this UPDATE evaluate against the
+	// same source. The eligibility check (next_attempt_at <= now()) is then
+	// immune to local clock skew.
+	backoffSecs := backoffFor(attempt).Seconds()
 	_, _ = p.pool.Exec(ctx, `
 		UPDATE outbox
-		SET publish_error  = $2,
-		    attempt_count  = $3,
-		    next_attempt_at = $4
+		SET publish_error   = $2,
+		    attempt_count   = $3,
+		    next_attempt_at = now() + make_interval(secs => $4)
 		WHERE outbox_id = $1
-	`, id, err.Error(), attempt, nextAttempt)
+	`, id, err.Error(), attempt, backoffSecs)
 }
 
 func backoffFor(attempt int) time.Duration {

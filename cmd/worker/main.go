@@ -77,11 +77,18 @@ func run() error {
 		return fmt.Errorf("create stream consumer: %w", err)
 	}
 
-	log.Printf("worker started durable=%s nats_url=%s rules=%d", durableName, natsURL, len(engine.Rules()))
+	log.Printf("worker started pid=%d durable=%s nats_url=%s rules=%d",
+		os.Getpid(), durableName, natsURL, len(engine.Rules()))
+
+	go func() {
+		<-ctx.Done()
+		log.Printf("worker pid=%d received shutdown signal, draining...", os.Getpid())
+	}()
+
 	if err := consumer.Consume(ctx); err != nil {
 		return fmt.Errorf("consume events: %w", err)
 	}
-	log.Print("worker stopped")
+	log.Printf("worker pid=%d stopped cleanly", os.Getpid())
 
 	return nil
 }

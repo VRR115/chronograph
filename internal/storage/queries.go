@@ -270,6 +270,24 @@ func (s *ProjectionStore) recentEventsForEntity(ctx context.Context, entityID st
 	return out, rows.Err()
 }
 
+// PruneRuleFirings deletes rule_firings rows older than the given timestamp.
+// Intended for an operator cron — rule_firings grows monotonically otherwise.
+//
+// NOTE: pruning breaks replay determinism. The state hash includes
+// rule_firings, so a replay of the original event stream will regenerate
+// every firing. After pruning, the live hash and the replay hash will
+// diverge. Either accept that or prune both halves with the same cutoff.
+func (s *ProjectionStore) PruneRuleFirings(ctx context.Context, olderThan time.Time) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, fmt.Errorf("projection store is not initialized")
+	}
+	tag, err := s.pool.Exec(ctx, `DELETE FROM rule_firings WHERE fired_at < $1`, olderThan)
+	if err != nil {
+		return 0, fmt.Errorf("prune rule_firings: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // rulesFiredFor returns distinct rule names that matched events on this
 // entity. Reads the rule_firings audit table so Assert-only and Close-only
 // rules (which don't write event_lineage) are included.

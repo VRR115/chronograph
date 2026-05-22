@@ -394,3 +394,95 @@ func TestIntegrationPublishConsume(t *testing.T) {
 		t.Fatal("timed out waiting for JetStream sequence")
 	}
 }
+
+// TestIntegrationConsumerWithoutFilter exercises the production worker's code
+// path: a Consumer with no FilterSubject. We publish two events on different
+// subjects with a unique entity prefix and assert both arrive. Tests the
+// "see everything" path that the filtered test above does not.
+func TestIntegrationConsumerWithoutFilter(t *testing.T) {
+	natsURL := os.Getenv("CHRONOGRAPH_NATS_URL")
+	if natsURL == "" {
+		t.Skip("set CHRONOGRAPH_NATS_URL to run integration test")
+	}
+
+	nc, err := nats.Connect(natsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Drain()
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	suffix := time.Now().UnixNano()
+	entityA := fmt.Sprintf("unfiltered-a-%d", suffix)
+	entityB := fmt.Sprintf("unfiltered-b-%d", suffix)
+	durableName := fmt.Sprintf("test-unfiltered-%d", suffix)
+
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_ = js.DeleteConsumer(ctx, StreamName, durableName)
+		if s, err := js.Stream(ctx, StreamName); err == nil {
+			_ = s.Purge(ctx, jetstream.WithPurgeSubject(SubjectRoot+".Asset."+entityA))
+			_ = s.Purge(ctx, jetstream.WithPurgeSubject(SubjectRoot+".Asset."+entityB))
+		}
+	})
+
+	publisher, err := NewPublisher(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.EnsureStream(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The consumer needs DeliverNew so it doesn't pick up pre-existing
+	// events on the shared stream from other tests / seed data.
+	seen := make(chan string, 16)
+	consumer, err := NewConsumer(nc, durableName, func(ctx context.Context, event events.Event, _ uint64) error {
+		// Filter in the handler instead of via FilterSubject so we still
+		// exercise the unfiltered consumer path.
+		if event.EntityID == entityA || event.EntityID == entityB {
+			seen <- event.EntityID
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer.WithDeliverNew()
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = consumer.Consume(runCtx) }()
+
+	// Give the consumer a moment to register with JetStream so DeliverNew
+	// catches the publishes below.
+	time.Sleep(500 * time.Millisecond)
+
+	for _, ent := range []string{entityA, entityB} {
+		ev, err := events.NewRootEvent("EntityCreated", "Asset", ent, 1, "unfiltered-run", map[string]any{"name": ent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := publisher.Publish(context.Background(), ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := map[string]bool{}
+	deadline := time.After(8 * time.Second)
+	for len(got) < 2 {
+		select {
+		case id := <-seen:
+			got[id] = true
+		case <-deadline:
+			t.Fatalf("only received %d/2 events: %v", len(got), got)
+		}
+	}
+	if !got[entityA] || !got[entityB] {
+		t.Fatalf("missed one entity: %v", got)
+	}
+}
